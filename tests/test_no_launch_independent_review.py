@@ -1,7 +1,5 @@
 """Independent no-launch negatives and one real SDK cancellation composition."""
-from dataclasses import replace
 import subprocess
-import sys
 import threading
 import unittest
 from unittest.mock import patch
@@ -9,6 +7,9 @@ from uuid import uuid4
 
 from desktop_pet.agents import AgentError, AgentRequest, AgentService, AgentSettings
 from desktop_pet.agents.execution_attempt import ExecutionAttempts, NoWorkerLaunchReceipt
+from desktop_pet.agents.guardian_native import OwnedProcess
+from desktop_pet.agents.service import _DSH_VERSION, dsh_installation, node_executable
+from tests import test_remote_agent_queue as fixture
 
 
 class NoLaunchIdentityIndependentReviewTests(unittest.TestCase):
@@ -45,7 +46,7 @@ class NoLaunchIdentityIndependentReviewTests(unittest.TestCase):
         with patch.object(service._execution_attempts, "finish", side_effect=RuntimeError("Synthetic seal unavailable")), \
              patch("desktop_pet.agents.service.subprocess.Popen", wraps=subprocess.Popen) as popen:
             with self.assertRaises(AgentError) as caught:
-                service.execute(replace(AgentSettings(), python_executable=sys.executable), "synthetic-key",
+                service.execute(AgentSettings(), "synthetic-key",
                     AgentRequest("Synthetic cancelled invocation", "agent"), {"conversation_id": str(uuid4())},
                     execution_attempt_callback=callback)
         self.assertIs(original, caught.exception)
@@ -65,41 +66,24 @@ class NoLaunchIdentityIndependentReviewTests(unittest.TestCase):
         self.assertIsNotNone(registry.receipt(active))
 
 
+@unittest.skipUnless(node_executable() is not None and all(
+    version == _DSH_VERSION for version in dsh_installation().values()),
+    "Pinned official DSH runtime is not installed")
 class NoLaunchSdkCancellationIndependentReviewTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        from tests.test_host_queue_review import HostQueueSdkCompositionReviewTests
-        HostQueueSdkCompositionReviewTests.setUpClass.__func__(cls)
-
-    def setUp(self):
-        from tests import test_remote_agent_queue as fixture
-        fixture.RemoteAgentQueueTests.setUp(self)
-
-    def tearDown(self):
-        from tests import test_remote_agent_queue as fixture
-        fixture.RemoteAgentQueueTests.tearDown(self)
-
-    def rpc(self, *args, **kwargs):
-        from tests import test_chat_images as fixture
-        return fixture.ChatImageTests.rpc(self, *args, **kwargs)
-
-    def configure(self, *args, **kwargs):
-        from tests import test_remote_agent_queue as fixture
-        return fixture.RemoteAgentQueueTests.configure(self, *args, **kwargs)
-
-    def send(self, *args, **kwargs):
-        from tests import test_remote_agent_queue as fixture
-        return fixture.RemoteAgentQueueTests.send(self, *args, **kwargs)
-
-    def job(self, ack): return self.chat._agent_queue.queue.get(ack["job_id"])
+    setUpClass = classmethod(fixture.RemoteAgentQueueTests.setUpClass.__func__)
+    setUp = fixture.RemoteAgentQueueTests.setUp
+    tearDown = fixture.RemoteAgentQueueTests.tearDown
+    rpc = fixture.RemoteAgentQueueTests.rpc
+    configure = fixture.RemoteAgentQueueTests.configure
+    send = fixture.RemoteAgentQueueTests.send
+    job = fixture.RemoteAgentQueueTests.job
 
     def test_cancel_before_launch_waits_for_finished_invocation_then_next_cid_really_executes(self):
         from tests.test_remote_controller import spin_until
         from PySide6.QtCore import QThreadPool
         reply = "Created no-launch-next.txt with actual B."
-        model = self.configure([("write_file", {"path": "no-launch-next.txt", "content": "B"}),
-            ("read_file", {"path": "no-launch-next.txt"}),
-            ("finish_task", {"status": "completed", "summary": reply}), "Unchecked final"])
+        model = self.configure([("write", {"file_path": "no-launch-next.txt", "content": "B"}),
+            ("read", {"file_path": "no-launch-next.txt"}), reply])
         entered, release = threading.Event(), threading.Event()
         service = self.chat._agent_service; original = service._context
         def validation(*args, **kwargs):
@@ -108,7 +92,7 @@ class NoLaunchSdkCancellationIndependentReviewTests(unittest.TestCase):
                 if not release.wait(10): raise AssertionError("Owned prelaunch validation was not released")
             return original(*args, **kwargs)
         with patch.object(service, "_context", side_effect=validation), \
-             patch("desktop_pet.agents.service.subprocess.Popen", wraps=subprocess.Popen) as actual_launch:
+             patch.object(OwnedProcess, "create", wraps=OwnedProcess.create) as actual_launch:
             first = self.send('Create no-launch-a.txt containing exactly "A".')
             try:
                 spin_until(entered.is_set, timeout=8)
@@ -128,12 +112,14 @@ class NoLaunchSdkCancellationIndependentReviewTests(unittest.TestCase):
                 release.set()
                 spin_until(lambda: self.job(first).state == "cancelled" and self.job(second).state == "completed", timeout=18)
                 spin_until(lambda: not self.chat.busy and not QThreadPool.globalInstance().activeThreadCount(), timeout=8)
-                self.assertEqual(1, actual_launch.call_count)
+                runners = [call for call in actual_launch.call_args_list
+                           if any(str(arg).endswith("worker.mjs") for arg in call.args[1])]
+                self.assertEqual(1, len(runners))
                 self.assertIsNone(context.handle)
                 self.assertIsNotNone(service.execution_no_launch(context.attempt))
                 self.assertIsNotNone(self.job(first).worker_closed_at)
                 self.assertIsNone(self.job(first).reply_id)
-                self.assertEqual(4, len(model.planner_calls))
+                self.assertEqual(3, len(model.planner_calls))
                 self.assertFalse((self.workspace / "no-launch-a.txt").exists())
                 self.assertEqual("B", (self.workspace / "no-launch-next.txt").read_text())
                 self.assertEqual(reply, self.chat.store.load_messages(other)[-1]["content"])

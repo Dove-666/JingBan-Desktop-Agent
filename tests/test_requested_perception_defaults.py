@@ -50,7 +50,7 @@ class RequestedPerceptionDefaultsTests(unittest.TestCase):
                           actual.observation_interval_seconds, actual.analysis_interval_seconds,
                           actual.change_threshold, actual.speech_cooldown_seconds,
                           actual.max_speeches_per_hour, actual.idle_pause_seconds),
-                         (True, True, "companion", 10, 30, .08, 30, 30, 585))
+                         (False, False, "companion", 10, 30, .08, 30, 30, 585))
         self.assertEqual(self.manager.load_scale(), 100)
         self.assertEqual(self.manager.load_theme(), "light")
         agent = self.manager.load_agent_settings()
@@ -159,8 +159,8 @@ class RequestedPerceptionDefaultsTests(unittest.TestCase):
         self.panels.append(panel)
         panel.show()
         self.app.processEvents()
-        self.assertTrue(panel.enabled_checkbox.isChecked())
-        self.assertTrue(panel.remote_checkbox.isChecked())
+        self.assertFalse(panel.enabled_checkbox.isChecked())
+        self.assertFalse(panel.remote_checkbox.isChecked())
         self.assertEqual(panel.commentary_mode_combo.currentData(), "companion")
         self.assertEqual((panel.observation_interval_input.value(), panel.analysis_interval_input.value(),
             panel.change_threshold_input.value(), panel.speech_cooldown_input.value(),
@@ -185,7 +185,7 @@ class RequestedPerceptionDefaultsTests(unittest.TestCase):
         self.assertEqual(controller.saved_settings, [])
 
     def test_loaded_defaults_drive_actual_cooldown_hourly_limit_and_idle_policy(self):
-        settings = self.manager.load_perception_settings()
+        settings = replace(self.manager.load_perception_settings(), enabled=True)
         agent = ProactiveAgent()
         first = agent.decide(event(), 0, settings)
         self.assertEqual(first.action, "speak")

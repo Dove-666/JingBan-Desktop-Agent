@@ -3,7 +3,7 @@
 from PySide6.QtCore import QEvent, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
+    QHBoxLayout, QLabel, QPushButton, QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .theme import apply_titlebar, color, current_theme, style_widget
@@ -36,55 +36,113 @@ class _HideOnCloseWindow(QWidget):
 class DebugPanel(SettingsControlsMixin, _HideOnCloseWindow):
     def __init__(self, pet_controller, settings_manager, chat_controller, parent=None,
                  perception_controller=None, memory_controller=None, memory_opener=None, settings_opener=None,
-                 camera_controller=None, remote_controller=None) -> None:
+                 camera_controller=None, remote_controller=None, open_settings_page=None) -> None:
         super().__init__(parent, Qt.WindowType.Window)
+        del remote_controller  # 远程连接配置已统一收敛至聊天窗内「设置」页。
         self.pet_controller = pet_controller
         self.settings_manager = settings_manager
         self.chat_controller = chat_controller
+        inspector_mode = perception_controller is not None
         self.setObjectName("debugPanel")
         self.setWindowTitle("鲸伴")
         self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, False)
         self.setMinimumSize(620, 580)
-        self.resize(730, 740)
-        style_widget(self, PANEL_STYLE)
+        self.resize(780, 760)
+        style_widget(self, PANEL_STYLE + """
+QPushButton#openSettingsPageButton {
+    background: #eaf2fa;
+    border: 1px solid #c4d7ec;
+    border-radius: 8px;
+    padding: 6px 12px;
+    color: #1f5382;
+    font-weight: 600;
+}
+QPushButton#openSettingsPageButton:hover {
+    background: #dceaf7;
+    border-color: #a9c6e4;
+}
+QWidget#debugPanel[auraTheme="dark"] QPushButton#openSettingsPageButton {
+    background: #1d2d42;
+    border-color: #344d6b;
+    color: #b7d6f5;
+}
+QWidget#debugPanel[auraTheme="dark"] QPushButton#openSettingsPageButton:hover {
+    background: #273b56;
+    border-color: #46668d;
+}
+""")
         layout = QVBoxLayout(self)
         layout.setContentsMargins(24, 22, 24, 22)
         layout.setSpacing(14)
-        title = QLabel("鲸伴控制台")
+        title = QLabel("感知与决策透视台" if inspector_mode else "鲸伴控制台")
         title.setObjectName("title")
         heading = QHBoxLayout()
         heading.addWidget(title, 1)
+        self.open_settings_button = None
+        settings_target = open_settings_page if callable(open_settings_page) else (
+            settings_opener if callable(settings_opener) else None
+        )
+        if inspector_mode and settings_target is not None:
+            self.open_settings_button = QPushButton("打开设置页")
+            self.open_settings_button.setObjectName("openSettingsPageButton")
+            self.open_settings_button.clicked.connect(lambda: settings_target("general") if open_settings_page else settings_target())
+            heading.addWidget(self.open_settings_button, 0, Qt.AlignmentFlag.AlignVCenter)
         layout.addLayout(heading)
-        subtitle = QLabel("调整角色、配置聊天服务，随时回到桌面继续互动。")
+        subtitle = QLabel(
+            "聚焦三层视觉预筛选、双模态专注度与自适应主动决策；日常配置已收敛至聊天窗内「设置」页。"
+            if inspector_mode else "调整角色、配置聊天服务，随时回到桌面继续互动。"
+        )
         subtitle.setObjectName("subtitle")
+        subtitle.setWordWrap(True)
         layout.addWidget(subtitle)
         self.tabs = QTabWidget()
         self.tabs.setObjectName("debugTabs")
         layout.addWidget(self.tabs, 1)
-        self.tabs.addTab(self._make_pet_tab(), "角色控制")
-        self.tabs.addTab(self._make_api_tab(), "API 设置")
         self.chat_panel = ChatPanel(chat_controller, memory_controller=memory_controller,
                                     memory_opener=memory_opener, settings_opener=settings_opener)
-        self.tabs.addTab(self.chat_panel, "聊天测试")
         self.perception_panel = None
-        if perception_controller is not None:
+        self.camera_panel = None
+        self.remote_panel = None
+        self.diagnostic_tabs = None
+        self._diagnostic_tab_widget = None
+        if inspector_mode:
             from .perception_panel import PerceptionPanel
             self.perception_panel = PerceptionPanel(perception_controller)
-            self.tabs.addTab(self.perception_panel, "屏幕感知")
-        self.camera_panel = None
-        if camera_controller is not None:
-            from .camera_panel import CameraPanel
-            self.camera_panel = CameraPanel(camera_controller)
-            self.tabs.addTab(self.camera_panel, "摄像头")
-        self.remote_panel = None
-        if remote_controller is not None:
-            from .remote_panel import RemotePanel
-            self.remote_panel = RemotePanel(remote_controller)
-            self.tabs.addTab(self.remote_panel, "远程连接")
-        layout.addWidget(_hint("关闭此面板会保留桌宠和当前会话。退出桌宠请使用角色右键菜单。"))
+            self.tabs.addTab(self.perception_panel, "感知与决策透视")
+            if camera_controller is not None:
+                from .camera_panel import CameraPanel
+                self.camera_panel = CameraPanel(camera_controller)
+                self.tabs.addTab(self.camera_panel, "双模态摄像头")
+            diagnostic_container = QWidget()
+            diag_layout = QVBoxLayout(diagnostic_container)
+            diag_layout.setContentsMargins(10, 10, 10, 10)
+            diag_layout.setSpacing(8)
+            diag_hint = _hint("日常角色、API 与远程设置请统一在聊天窗「设置」页中操作；此处仅保留开发联调工具。")
+            diag_hint.setObjectName("diagnosticScopeBanner")
+            diag_layout.addWidget(diag_hint)
+            self.diagnostic_tabs = QTabWidget()
+            self.diagnostic_tabs.setObjectName("debugDiagnosticTabs")
+            self.diagnostic_tabs.addTab(self._make_pet_tab(), "角色控制")
+            self.diagnostic_tabs.addTab(self._make_api_tab(), "API 设置")
+            self.diagnostic_tabs.addTab(self.chat_panel, "聊天联调")
+            diag_layout.addWidget(self.diagnostic_tabs, 1)
+            self._diagnostic_tab_widget = diagnostic_container
+            self.tabs.addTab(diagnostic_container, "联调诊断")
+        else:
+            self.tabs.addTab(self._make_pet_tab(), "角色控制")
+            self.tabs.addTab(self._make_api_tab(), "API 设置")
+            self.tabs.addTab(self.chat_panel, "聊天测试")
+        layout.addWidget(_hint(
+            "关闭此透视台会保留桌宠和当前会话。日常配置请前往聊天窗内「设置」页。"
+            if inspector_mode else "关闭此面板会保留桌宠和当前会话。退出桌宠请使用角色右键菜单。"
+        ))
 
     def show_chat_tab(self) -> None:
-        self.tabs.setCurrentWidget(self.chat_panel)
+        if self.diagnostic_tabs is not None and self._diagnostic_tab_widget is not None:
+            self.tabs.setCurrentWidget(self._diagnostic_tab_widget)
+            self.diagnostic_tabs.setCurrentWidget(self.chat_panel)
+        else:
+            self.tabs.setCurrentWidget(self.chat_panel)
         self.present()
 
     def hideEvent(self, event) -> None:

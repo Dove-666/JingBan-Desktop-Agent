@@ -1,0 +1,80 @@
+{
+  "receipt": {
+    "expected": "file",
+    "run": "completed",
+    "availability": "available",
+    "verification": "passed",
+    "checked_reference": "artifact_9782567e875d9e538ed8bbc38dcc4165d6052d7e1e54930b21ed7b875826fee9",
+    "verified_reference": "artifact_9782567e875d9e538ed8bbc38dcc4165d6052d7e1e54930b21ed7b875826fee9",
+    "totals": [
+      {
+        "category": "写作",
+        "minutes": 82
+      },
+      {
+        "category": "练习",
+        "minutes": 45
+      },
+      {
+        "category": "阅读",
+        "minutes": 60
+      }
+    ],
+    "total_minutes": 187
+  },
+  "list": {
+    "request": {
+      "id": "d58823fe-09ca-4e90-8bc2-12080ab72c87",
+      "method": "artifact.list",
+      "params": {
+        "conversation_id": "581135ac-3479-4e99-9281-d73b36962fc4"
+      }
+    },
+    "response": {
+      "id": "d58823fe-09ca-4e90-8bc2-12080ab72c87",
+      "ok": true,
+      "result": {
+        "artifacts": [
+          {
+            "reference": "artifact_9782567e875d9e538ed8bbc38dcc4165d6052d7e1e54930b21ed7b875826fee9",
+            "name": "result.csv",
+            "mime": "application/vnd.ms-excel",
+            "bytes": 46,
+            "sha256": "13e70339308a762cac38465c769d5b591b3a736c2f3216fcbd14d010e94c4f15",
+            "verification_scope": "immutable_byte_snapshot",
+            "message_id": "361eb034-fbe5-4516-8862-221f0450233e",
+            "content_check": "category_minutes_passed"
+          }
+        ]
+      }
+    }
+  },
+  "get": {
+    "request": {
+      "id": "5300e683-979b-46fe-a51f-6a65a2c186fd",
+      "method": "artifact.get",
+      "params": {
+        "conversation_id": "581135ac-3479-4e99-9281-d73b36962fc4",
+        "reference": "artifact_9782567e875d9e538ed8bbc38dcc4165d6052d7e1e54930b21ed7b875826fee9",
+        "offset": 0,
+        "limit": 262144
+      }
+    },
+    "response": {
+      "id": "5300e683-979b-46fe-a51f-6a65a2c186fd",
+      "ok": true,
+      "result": {
+        "reference": "artifact_9782567e875d9e538ed8bbc38dcc4165d6052d7e1e54930b21ed7b875826fee9",
+        "name": "result.csv",
+        "mime": "application/vnd.ms-excel",
+        "bytes": 46,
+        "sha256": "13e70339308a762cac38465c769d5b591b3a736c2f3216fcbd14d010e94c4f15",
+        "verification_scope": "immutable_byte_snapshot",
+        "offset": 0,
+        "data_base64": "57G75YirLOWIhumSn+aVsArpmIXor7ssNjAK5YaZ5L2cLDgyCue7g+S5oCw0NQ==",
+        "next_offset": null,
+        "total_bytes": 46
+      }
+    }
+  }
+}

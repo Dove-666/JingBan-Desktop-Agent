@@ -69,12 +69,18 @@ class ApplicationController(QObject):
         self.gomoku_commentary = None
         self._shutting_down = False
         self.shutdown_errors = []
+        self._pending_proposal_action = None
+        self.chat.history_busy_changed.connect(self._flush_pending_proposal_action)
         self.pet.debug_requested.connect(self.open_settings)
         self.pet.chat_requested.connect(self.open_chat_window)
         self.pet.xiangqi_requested.connect(self.open_xiangqi_window)
         self.pet.gomoku_requested.connect(self.open_gomoku_window)
         self.pet.closed.connect(self.shutdown)
         self.pet.bubble.conversation_requested.connect(self.open_linked_conversation)
+        if hasattr(self.pet.bubble, "proposal_action_requested"):
+            self.pet.bubble.proposal_action_requested.connect(self.handle_proactive_proposal)
+        if hasattr(self.pet.bubble, "feedback_observed"):
+            self.pet.bubble.feedback_observed.connect(self._handle_bubble_feedback)
         self.pet.click_handler = self._pet_clicked
         self.tray = DesktopTray(self, config.image_path, self)
         self.pet.context_menu = self.tray.menu
@@ -148,10 +154,12 @@ class ApplicationController(QObject):
         if self._shutting_down:
             return
         if self.debug_panel is None:
-            self.debug_panel = DebugPanel(self.pet_controller, self.settings, self.chat,
-                                          perception_controller=self.perception, memory_controller=self.memory,
-                                          memory_opener=self.open_memory_window, settings_opener=self.open_api_settings,
-                                          camera_controller=self.camera, remote_controller=self.remote)
+            self.debug_panel = DebugPanel(
+                self.pet_controller, self.settings, self.chat,
+                perception_controller=self.perception, memory_controller=self.memory,
+                memory_opener=self.open_memory_window, settings_opener=self.open_api_settings,
+                camera_controller=self.camera, open_settings_page=self.open_settings,
+            )
             self.debug_panel._placement = WindowPlacement(self.debug_panel, self.settings.config_path, "debug")
         self.debug_panel.present()
 
@@ -265,6 +273,40 @@ class ApplicationController(QObject):
         self.open_chat_window()
         self.chat.open_conversation(conversation_id, focus_message_id=message_id)
 
+    def handle_proactive_proposal(self, conversation_id: str, message_id: str, choice: str) -> None:
+        if self._shutting_down or choice not in {"agent", "explain", "dismiss", "snooze_app", "less_often"}:
+            return
+        if choice == "agent":
+            self._pending_proposal_action = None
+            self.open_linked_conversation(conversation_id, message_id)
+            return
+        if choice in {"dismiss", "snooze_app", "less_often"}:
+            self.chat.respond_to_proactive_proposal(conversation_id, message_id, choice)
+            return
+        self.open_chat_window()
+        if conversation_id == self.chat.current_conversation_id and not self.chat.history_loading:
+            self._pending_proposal_action = None
+            self.chat.respond_to_proactive_proposal(conversation_id, message_id, choice)
+            return
+        self._pending_proposal_action = (conversation_id, message_id, choice)
+        if not self.chat.open_conversation(conversation_id, focus_message_id=message_id):
+            self._pending_proposal_action = None
+
+    def _flush_pending_proposal_action(self, loading: bool) -> None:
+        if loading or self._shutting_down or self._pending_proposal_action is None:
+            return
+        conversation_id, message_id, choice = self._pending_proposal_action
+        self._pending_proposal_action = None
+        if conversation_id == self.chat.current_conversation_id:
+            self.chat.respond_to_proactive_proposal(conversation_id, message_id, choice)
+
+    def _handle_bubble_feedback(self, _conversation_id: str, message_id: str, outcome: str) -> None:
+        if self._shutting_down:
+            return
+        recorder = getattr(self.perception, "record_user_feedback", None)
+        if callable(recorder):
+            recorder(message_id, outcome)
+
     def open_memory_window(self):
         if self._shutting_down:
             return
@@ -311,6 +353,7 @@ class ApplicationController(QObject):
         if self._shutting_down:
             return
         self._shutting_down = True
+        self._pending_proposal_action = None
         def safely(label, operation):
             try:
                 operation()

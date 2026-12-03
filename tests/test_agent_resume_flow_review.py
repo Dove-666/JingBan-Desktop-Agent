@@ -1,9 +1,7 @@
 """Owned, model-free request interleavings across Stop and Agent timeout."""
 from copy import deepcopy
-from contextlib import ExitStack
 import threading
 import unittest
-from unittest.mock import patch
 
 from desktop_pet.agents import AgentError
 from desktop_pet.api_client import ChatReply
@@ -32,20 +30,11 @@ class HeldChat:
 
 class AgentResumeFlowReviewTests(unittest.TestCase):
     setUpClass = classmethod(fixture.AgentChatRoutingTests.setUpClass.__func__)
+    setUp = fixture.AgentChatRoutingTests.setUp
     tearDown = fixture.AgentChatRoutingTests.tearDown
     controller = fixture.AgentChatRoutingTests.controller
     spin = fixture.AgentChatRoutingTests.spin
     finish = fixture.AgentChatRoutingTests.finish
-
-    def setUp(self):
-        # Real immutable empty snapshots, without reading machine-local runtime
-        # configuration. These tests exercise request interleavings, not tools.
-        from desktop_pet.agents import office_runtime, execution_runtime
-        stack = ExitStack()
-        self.addCleanup(stack.close)
-        stack.enter_context(patch.object(office_runtime, "load_office_runtime", return_value=None))
-        stack.enter_context(patch.object(execution_runtime, "load_execution_runtime", return_value=None))
-        fixture.AgentChatRoutingTests.setUp(self)
 
     def test_stopped_agent_late_progress_and_result_cannot_replace_new_chat(self):
         client = HeldChat()
@@ -59,7 +48,7 @@ class AgentResumeFlowReviewTests(unittest.TestCase):
         old_progress = self.agent.progress
         self.assertTrue(self.chat.stop_request(cid))
         self.assertTrue(self.chat.send("你好，继续聊一句", agent_mode=False))
-        self.spin(client.started.is_set)
+        self.spin(lambda: client.started.is_set() and self.chat._request_phase == "generating_reply")
         current = self.chat._active_request
         token, phase = self.chat._request_id, self.chat._request_phase
         old_progress("computer")

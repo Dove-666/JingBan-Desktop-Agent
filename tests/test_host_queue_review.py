@@ -15,6 +15,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 from desktop_pet.agents.contracts import AgentError
+from desktop_pet.agents.service import _DSH_VERSION, dsh_installation, node_executable
 from desktop_pet.agents.coordinator import HostAgentCoordinator, CoordinatorError, operation_identity
 from desktop_pet.agents.job_queue import JobQueue
 from desktop_pet.agents.settings import AgentSettings
@@ -23,6 +24,7 @@ from desktop_pet.remote.errors import RemoteError
 from desktop_pet.remote.settings import RemotePreferences
 from desktop_pet.remote.sync import RemoteSyncStore
 from desktop_pet.settings_manager import ApiSettings
+from tests import test_remote_agent_queue as remote_fixture
 
 
 class _Clock:
@@ -387,40 +389,18 @@ class HostQueueQtCacheReviewTests(unittest.TestCase):
         self.assertFalse(self.chat._agent_queue_timer.isActive())
 
 
+@unittest.skipUnless(node_executable() is not None and all(
+    version == _DSH_VERSION for version in dsh_installation().values()),
+    "Pinned official DSH runtime is not installed")
 class HostQueueSdkCompositionReviewTests(unittest.TestCase):
-    """One real isolated SDK/loopback case; no external model or real user data."""
-    @classmethod
-    def setUpClass(cls):
-        from PySide6.QtWidgets import QApplication
-        from agent_backend.nanobot.tests.test_worker import PYTHON
-        if not PYTHON.is_file(): raise unittest.SkipTest("Isolated SDK unavailable")
-        cls.app = QApplication.instance() or QApplication([])
-
-    def setUp(self):
-        from tests import test_remote_agent_queue as fixture
-        fixture.RemoteAgentQueueTests.setUp(self)
-
-    def tearDown(self):
-        from tests import test_remote_agent_queue as fixture
-        fixture.RemoteAgentQueueTests.tearDown(self)
-
-    def rpc(self, *args, **kwargs):
-        from tests import test_chat_images as fixture
-        return fixture.ChatImageTests.rpc(self, *args, **kwargs)
-
-    def configure(self, *args, **kwargs):
-        from tests import test_remote_agent_queue as fixture
-        return fixture.RemoteAgentQueueTests.configure(self, *args, **kwargs)
-
-    def send(self, *args, **kwargs):
-        from tests import test_remote_agent_queue as fixture
-        return fixture.RemoteAgentQueueTests.send(self, *args, **kwargs)
-
-    def job(self, ack): return self.chat._agent_queue.queue.get(ack["job_id"])
-
-    def idle(self):
-        from tests import test_remote_agent_queue as fixture
-        fixture.RemoteAgentQueueTests.idle(self)
+    setUpClass = classmethod(remote_fixture.RemoteAgentQueueTests.setUpClass.__func__)
+    setUp = remote_fixture.RemoteAgentQueueTests.setUp
+    tearDown = remote_fixture.RemoteAgentQueueTests.tearDown
+    rpc = remote_fixture.RemoteAgentQueueTests.rpc
+    configure = remote_fixture.RemoteAgentQueueTests.configure
+    send = remote_fixture.RemoteAgentQueueTests.send
+    job = remote_fixture.RemoteAgentQueueTests.job
+    idle = remote_fixture.RemoteAgentQueueTests.idle
 
     def test_same_conversation_steer_is_not_a_job_and_other_conversation_waits_for_real_closure(self):
         from tests.test_remote_controller import spin_until
@@ -428,12 +408,12 @@ class HostQueueSdkCompositionReviewTests(unittest.TestCase):
         def blocked_first(_):
             entered.set()
             if not release.wait(10): raise AssertionError("Synthetic planner was not released")
-            return ("write_file", {"path": "late-a.txt", "content": "A"})
+            return ("write", {"file_path": "late-a.txt", "content": "A"})
         reply = "Created separate-b.txt after the first task was actually stopped."
         model = self.configure([blocked_first,
-            ("write_file", {"path": "separate-b.txt", "content": "B"}),
-            ("read_file", {"path": "separate-b.txt"}),
-            ("finish_task", {"status": "completed", "summary": reply}), "Unchecked rewrite"])
+            ("write", {"file_path": "separate-b.txt", "content": "B"}),
+            ("read", {"file_path": "separate-b.txt"}),
+            reply])
         selected = self.chat.current_conversation_id
         first = self.send('Create late-a.txt containing exactly "A".')
         try:
@@ -476,7 +456,7 @@ class HostQueueSdkCompositionReviewTests(unittest.TestCase):
             self.assertEqual(selected, self.chat.current_conversation_id)
             rows = self.chat.store.load_messages(self.cid)
             self.assertTrue(any(row["content"] == steering and row["metadata"].get("agent_steering") is True for row in rows))
-            self.assertEqual(5, len(model.planner_calls))
+            self.assertEqual(4, len(model.planner_calls))
         finally: release.set()
 
 

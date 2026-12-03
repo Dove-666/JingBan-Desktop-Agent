@@ -102,6 +102,16 @@ async function runFixture(t, { responder, tools = true, mode = 'ask' } = {}) {
   return { directory, server, events, runner, frame };
 }
 
+test('an explicitly requested file remains missing after a successful text-only SDK turn', { timeout: 120000 }, async t => {
+  const fixture = await runFixture(t, { responder: () => ({ text: '文件已生成。' }) });
+  fixture.frame.context.expected_delivery = 'file';
+  const result = await fixture.runner.run(fixture.frame);
+  assert.equal(result.run_status, 'completed');
+  assert.equal(result.status, 'needs_user');
+  assert.deepEqual(result.artifacts, []);
+  assert.match(result.reply, /尚无可领取/);
+});
+
 test('official SDK preserves visible progress before real tools and keeps final reply separate', { timeout: 120000 }, async t => {
   const fixture = await runFixture(t, { responder: (body, count) => count === 1 ? {
     note: '先创建报告，随后检查结果。', tool: 'write',

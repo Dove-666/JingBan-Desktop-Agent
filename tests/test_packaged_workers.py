@@ -9,10 +9,8 @@ import unittest
 from unittest.mock import patch
 
 from desktop_pet import bundle_runtime
-from desktop_pet.agents import execution_runtime
 from desktop_pet.agents.settings import AgentSettings
 from desktop_pet.agents.contracts import AgentValidationError
-from agent_backend.nanobot import runtime_paths
 
 
 class PackagedWorkerTests(unittest.TestCase):
@@ -41,25 +39,6 @@ class PackagedWorkerTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, patch.object(sys, "frozen", True, create=True), \
                 patch.dict(os.environ, {"LOCALAPPDATA": temporary, "JINGBAN_PROFILE_DIR": ""}):
             self.assertEqual(bundle_runtime.frozen_workspace_root(), Path(temporary) / "AURA Desktop Pet/agent_workspace")
-
-    def test_backend_node_uses_shipped_runtime_without_host_path(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            root = Path(temporary)
-            node = root / "runtime/node/node.exe"
-            node.parent.mkdir(parents=True)
-            node.write_bytes(b"MZ synthetic path fixture")
-            module = root / "agent_backend/nanobot/runtime_paths.py"
-            with patch.object(runtime_paths, "__file__", str(module)), \
-                    patch.object(runtime_paths.shutil, "which", side_effect=AssertionError("Host Node must not be consulted")):
-                self.assertEqual(runtime_paths.node_executable(), str(node))
-
-    def test_packaged_project_execution_gate_does_not_read_host_configuration(self):
-        for frozen, environment in ((True, ""), (False, "1")):
-            with self.subTest(frozen=frozen), patch.object(sys, "frozen", frozen, create=True), \
-                    patch.dict(os.environ, {"JINGBAN_PACKAGED": environment}), \
-                    patch.object(Path, "lstat", side_effect=AssertionError("No developer opt-in read")):
-                self.assertIsNone(execution_runtime.load_execution_runtime())
-                self.assertIsNone(execution_runtime.capture_execution_runtime().configuration)
 
     def test_memory_worker_import_is_pure_python_when_qt_is_unavailable(self):
         root = str(Path(__file__).resolve().parent.parent)

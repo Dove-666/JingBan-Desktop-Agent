@@ -59,3 +59,4 @@ class AgentResult:
     status: str = "completed"
     artifacts: tuple[dict, ...] = ()
     acceptance: dict | None = None
+    delivery: dict | None = None

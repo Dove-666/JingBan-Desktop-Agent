@@ -22,6 +22,7 @@ import threading
 import time
 from uuid import UUID, uuid4
 
+from .assist_delivery import assess_delivery, expected_kind, staged_inputs
 from .contracts import AgentError, AgentRequest, AgentResult, AgentValidationError
 from .settings import AGENT_WORKSPACE_ROOT, AgentSettings, shared_api_settings, validate_api
 from ..bundle_runtime import bundled_node_executable, bundled_python_executable, frozen_workspace_root
@@ -855,6 +856,10 @@ class AgentService:
             if item["role"] != "system":
                 clean.append({"role": item["role"], "content": _redact(item["content"], secrets)})
         safe = {"messages": clean}
+        if context.get("resume_messages"):
+            safe["resume_messages"] = [{"role": item["role"], "content": _redact(item["content"][:2000], secrets)}
+                for item in context["resume_messages"][-12:] if isinstance(item, dict)
+                and item.get("role") in {"user", "assistant"} and isinstance(item.get("content"), str)]
         personality = context.get("personality")
         if isinstance(personality, str) and personality.strip():
             safe["personality"] = _redact(personality[:24000], secrets)
@@ -919,10 +924,25 @@ class AgentService:
             if not self._execution_lock.acquire(blocking=False):
                 raise _error("busy")
             acquired = True
-            outcome = self._execute_impl(settings, key, request, context, cancellation_event,
-                progress_callback, event_callback, interaction_callback, image_resolver,
-                diagnostic_callback, bound, worker_dispatch_guard, execution_attempt=attempt,
-                guardian_launch=guardian_launch)
+            if not isinstance(context, dict) or not isinstance(settings, AgentSettings):
+                raise AgentValidationError("Agent 请求或设置无效。")
+            verify = context.get("verification") == "category_minutes"
+            workspace = settings.workspace or _workspace_root()
+            if context.get("selected_files"):
+                settings.validate()
+                self._check_guardian_scope(workspace)
+            try:
+                with staged_inputs(context.get("selected_files", ()), workspace, verify) as inputs:
+                    documents, totals, private = inputs
+                    context = dict(context, staged_documents=documents, input_totals=totals, private_inputs=private)
+                    outcome = self._execute_impl(settings, key, request, context, cancellation_event,
+                        progress_callback, event_callback, interaction_callback, image_resolver,
+                        diagnostic_callback, bound, worker_dispatch_guard, execution_attempt=attempt,
+                        guardian_launch=guardian_launch)
+            except ValueError as exc:
+                if isinstance(exc, AgentValidationError):
+                    raise
+                raise AgentValidationError(str(exc)) from None
             with self._lock:
                 unresolved = any(handle in self._worker_cleanup_pending for handle in handles)
             if unresolved:
@@ -972,6 +992,11 @@ class AgentService:
             if not current or event.is_set() or self._closed.is_set():
                 raise _error("cancelled")
         config, safe_context, secrets = self._context(context, key, request, settings)
+        if context.get("staged_documents"):
+            safe_context["confirmed_files"] = context["staged_documents"]
+        expected = expected_kind(context.get("expected_delivery"), request.task)
+        if expected == "file":
+            safe_context["expected_delivery"] = "file"
         ensure_current()
         executable = node_executable()
         if executable is None or not executable.is_file():
@@ -1176,17 +1201,27 @@ class AgentService:
                                     workspace=options["workspace"], presented=True,
                                     expected_hash=artifact.get("sha256"), expected_size=artifact.get("size_bytes"),
                                     private_roots=(self._session_store.root, self._artifact_store.root,
-                                                   self._guardian_config / "host_job_guardian"),
+                                                   self._guardian_config / "host_job_guardian",
+                                                   *([context["private_inputs"]] if context.get("private_inputs") else []),
+                                                   *context.get("selected_files", ())),
                                     private_profile=self._guardian_config))
                             except (ValueError, OSError): failed = True
-                        # DSH owns completion. Do not replace its reply using a
-                        # second model judge or legacy finish_task/GUI receipt.
+                        # Keep the runtime outcome separate from the evidence in the registered download.
                         reply = _redact(frame["reply"], secrets)
+                        delivery = assess_delivery(expected, frame.get("run_status", status), deliveries, failed, context.get("input_totals"),
+                            context.get("verification") == "category_minutes",
+                            lambda ref: self._artifact_store.verified_snapshot(cid, ref))
+                        if delivery["availability"] == "missing":
+                            reply = "本轮未登记可领取的结果文件，请检查执行记录后重新交付。"
+                            status = "needs_user"
+                        elif delivery["verification"] == "failed":
+                            reply = "已登记结果文件，但分类时长未通过核对，请检查输入列、分类与合计。"
+                            status = "needs_user"
                         if failed:
                             reply += "\n\n部分文件未能保存为下载副本，原文件已保留。"
                             status = "needs_user"
                         result = AgentResult(reply, frame.get("emotion", "neutral"), request.kind,
-                                             status=status, artifacts=tuple(deliveries))
+                                             status=status, artifacts=tuple(deliveries), delivery=delivery)
                         self._runtime_health[str(executable)] = True
                 if result is not None:
                     if result.status == "completed": notify("completed")
@@ -1284,6 +1319,7 @@ class AgentService:
                     raise ValueError()
             elif kind == "final":
                 if (not isinstance(frame.get("reply"), str) or not frame["reply"].strip()
+                        or ("run_status" in frame and frame["run_status"] not in {"completed", "needs_user"})
                         or frame.get("emotion", "neutral") not in _EMOTIONS
                         or frame.get("status", "completed") not in {"completed", "needs_user", "cancelled", "timed_out"}):
                     raise ValueError()

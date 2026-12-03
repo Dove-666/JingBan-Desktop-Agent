@@ -18,8 +18,8 @@ COMMENTARY_MODES = frozenset({"quiet", "companion"})
 
 @dataclass(frozen=True)
 class PerceptionSettings:
-    enabled: bool = True
-    allow_remote: bool = True
+    enabled: bool = False
+    allow_remote: bool = False
     observation_interval_seconds: int = 10
     analysis_interval_seconds: int = 30
     change_threshold: float = 0.08
@@ -29,11 +29,15 @@ class PerceptionSettings:
     idle_pause_seconds: int = 585
     privacy_keywords: tuple[str, ...] = DEFAULT_PRIVACY_KEYWORDS
     excluded_apps: tuple[str, ...] = DEFAULT_EXCLUDED_APPS
+    selected_window_only: bool = False
+    remote_origin: str = ""
 
     def validate(self) -> None:
+        if not isinstance(self.remote_origin, str) or len(self.remote_origin) > 320:
+            raise ValueError("授权服务地址无效。")
         if not isinstance(self.commentary_mode, str) or self.commentary_mode not in COMMENTARY_MODES:
             raise ValueError("主动评论模式必须为 quiet 或 companion。")
-        if not isinstance(self.enabled, bool) or not isinstance(self.allow_remote, bool):
+        if not all(type(value) is bool for value in (self.enabled, self.allow_remote, self.selected_window_only)):
             raise ValueError("感知启用与远程分析选项必须为布尔值。")
         integer_ranges = (
             ("观察间隔", self.observation_interval_seconds, 5, 30),

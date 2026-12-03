@@ -67,7 +67,7 @@ class PhoneAttachmentUiTest {
         assertEquals(0, actions.sends)
     }
 
-    private open class QuietActions : UiActions {
+    internal open class QuietActions : UiActions {
         var sends = 0
         override fun pair(payload: String) = Unit
         override fun consumePairInfo() = Unit

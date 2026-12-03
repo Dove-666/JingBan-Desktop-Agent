@@ -1,9 +1,22 @@
+@file:OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+
 package com.aura.companion.data
 
 import android.content.Context
+import android.app.Application
+import android.net.Uri
 import android.util.Base64
+import androidx.lifecycle.viewModelScope
 import androidx.test.core.app.ApplicationProvider
+import com.aura.companion.ArtifactReceipts
+import com.aura.companion.AuraViewModel
+import com.aura.companion.ui.ArtifactReceiptState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.test.resetMain
+import kotlinx.coroutines.test.setMain
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -32,6 +45,7 @@ class AgentArtifactRepositoryTest {
         var wrongOffset = false
         var changedMetadata = false
         var messageId: String? = null
+        var listContentCheck: String? = null
         var chunkMessageId: String? = null
         var beforeChunk: (() -> Unit)? = null
         var gets = 0
@@ -46,7 +60,8 @@ class AgentArtifactRepositoryTest {
             fun ok(value: JSONObject) = JSONObject().put("ok", true).put("result", value)
             return when(method) {
                 "status" -> ok(JSONObject().put("protocol_version", 1).put("capabilities", JSONArray(listOf("artifact.list", "artifact.get"))))
-                "artifact.list" -> ok(JSONObject().put("artifacts", JSONArray().also { if (params.getString("conversation_id") == cid) it.put(metadata()) }))
+                "artifact.list" -> ok(JSONObject().put("artifacts", JSONArray().also { if (params.getString("conversation_id") == cid)
+                    it.put(metadata().apply { listContentCheck?.let { put("content_check", it) } }) }))
                 "artifact.get" -> {
                     require(params.getString("conversation_id") == cid && params.getString("reference") == reference)
                     gets++; beforeChunk?.also { beforeChunk = null }?.invoke()
@@ -91,6 +106,30 @@ class AgentArtifactRepositoryTest {
         } finally { repo.close() }
     }
 
+    @Test fun listOnlyContentCheckDoesNotChangeDownloadAndSaveReceiptIsScopedToExactIdentity() = runBlocking<Unit> {
+        val rpc = Rpc(); val repo = AppRepository(context, rpc, database(), Vault())
+        try {
+            rpc.cid = repo.newConversation()
+            rpc.listContentCheck = "category_minutes_passed"
+            repo.reconnect()
+            val artifact = repo.state.value.agentArtifacts.single()
+            assertEquals(rpc.listContentCheck, artifact.contentCheck)
+            val result = repo.downloadArtifact(rpc.cid, rpc.reference)!!
+            assertArrayEquals(rpc.data, result.file.readBytes())
+            result.file.delete()
+            val prefs = context.getSharedPreferences("qa-receipts", Context.MODE_PRIVATE)
+            val receipts = ArtifactReceipts(prefs)
+            val key = receipts.key("desktop", rpc.cid, artifact)
+            assertFalse(receipts.saved(key))
+            assertTrue(receipts.markSaved(key))
+            assertTrue(ArtifactReceipts(prefs).saved(key))
+            assertFalse(receipts.saved(receipts.key("another-computer", rpc.cid, artifact)))
+            assertFalse(receipts.saved(receipts.key("desktop", "another-conversation", artifact)))
+            assertFalse(receipts.saved(receipts.key("desktop", rpc.cid, artifact.copy(sha256 = "0".repeat(64)))))
+            assertNull(parseAgentArtifact(rpc.metadata().put("content_check", "unknown"))!!.contentCheck)
+        } finally { repo.close() }
+    }
+
     @Test fun artifactKeepsOwningMessageAndAllowsAssociationToArriveDuringDownload() = runBlocking<Unit> {
         val rpc = Rpc(); val repo = AppRepository(context, rpc, database(), Vault())
         try {
@@ -101,6 +140,58 @@ class AgentArtifactRepositoryTest {
             val result = repo.downloadArtifact(rpc.cid, rpc.reference)!!
             assertArrayEquals(rpc.data, result.file.readBytes()); result.file.delete()
         } finally { repo.close() }
+    }
+
+    @Test fun doubleTapPickerCancellationWriteFailureAndActualSaveThroughViewModel() {
+        val dispatcher = StandardTestDispatcher()
+        Dispatchers.setMain(dispatcher)
+        val app = ApplicationProvider.getApplicationContext<Application>()
+        val rpc = Rpc()
+        val repo = AppRepository(app, rpc, database(), Vault())
+        val model = AuraViewModel(app, repo)
+        val destination = File.createTempFile("qa-csv-", ".csv", app.cacheDir)
+        fun waitFor(condition: () -> Boolean) {
+            val until = System.nanoTime() + 8_000_000_000L
+            while (!condition() && System.nanoTime() < until) {
+                dispatcher.scheduler.runCurrent()
+                Thread.sleep(2)
+            }
+            assertTrue("Real repository and Android save operation completed", condition())
+        }
+        fun current() = model.state.value.agentArtifacts.singleOrNull()?.receipt
+        var pickers = 0
+        fun tap() = model.prepareArtifact(rpc.reference) { _, _ -> pickers++ }
+        try {
+            runBlocking { rpc.cid = repo.newConversation(); repo.reconnect() }
+            waitFor { current() == ArtifactReceiptState.AVAILABLE }
+            tap(); tap()
+            waitFor { current() == ArtifactReceiptState.CHOOSING }
+            tap()
+            assertEquals(1, pickers)
+            model.finishArtifactSave(null)
+            waitFor { current() == ArtifactReceiptState.AVAILABLE }
+            tap()
+            waitFor { current() == ArtifactReceiptState.CHOOSING }
+            model.finishArtifactSave(Uri.fromFile(app.cacheDir))
+            waitFor { current() == ArtifactReceiptState.SAVE_FAILED }
+            tap()
+            waitFor { current() == ArtifactReceiptState.CHOOSING }
+            model.finishArtifactSave(Uri.fromFile(destination))
+            waitFor { current() == ArtifactReceiptState.SAVED }
+            assertArrayEquals(rpc.data, destination.readBytes())
+            val receipts = ArtifactReceipts(app.getSharedPreferences("artifact-receipts", 0))
+            val key = receipts.key("desktop", rpc.cid, repo.state.value.agentArtifacts.single())
+            assertTrue(receipts.saved(key))
+            runBlocking { repo.disconnect(); repo.reconnect() }
+            waitFor { current() == ArtifactReceiptState.SAVED }
+            assertEquals(3, pickers)
+        } finally {
+            destination.delete()
+            model.viewModelScope.cancel()
+            dispatcher.scheduler.runCurrent()
+            runBlocking { repo.close() }
+            Dispatchers.resetMain()
+        }
     }
 
     @Test fun corruptDataChangedMetadataAndOutOfOrderChunkAreNeverDelivered() = runBlocking<Unit> {

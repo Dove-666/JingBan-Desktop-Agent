@@ -93,7 +93,10 @@ data class UiPendingAttachment(
 data class UiAgentFileResource(val path: String, val access: String, val directory: Boolean)
 data class UiAgentInteraction(val id: String, val kind: String, val question: String,
     val conversationId: String, val options: List<String> = emptyList(), val resource: UiAgentFileResource? = null)
-data class UiAgentArtifact(val reference: String, val name: String, val bytes: Long, val messageId: String? = null)
+enum class ArtifactReceiptState { AVAILABLE, RECEIVING, CHOOSING, WRITING, SAVED, RECEIVE_FAILED, SAVE_FAILED }
+
+data class UiAgentArtifact(val reference: String, val name: String, val bytes: Long, val messageId: String? = null,
+    val contentCheck: String? = null, val receipt: ArtifactReceiptState = ArtifactReceiptState.AVAILABLE)
 sealed interface UiAgentAnswer {
     data class Text(val text: String) : UiAgentAnswer
     data class Permission(val allowed: Boolean) : UiAgentAnswer

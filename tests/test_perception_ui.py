@@ -17,6 +17,8 @@ from desktop_pet.ui.perception_panel import PerceptionPanel
 class FakePerceptionSettings:
     enabled: bool = False
     allow_remote: bool = False
+    selected_window_only: bool = False
+    remote_origin: str = ""
     commentary_mode: str = "companion"
     observation_interval_seconds: int = 10
     analysis_interval_seconds: int = 60

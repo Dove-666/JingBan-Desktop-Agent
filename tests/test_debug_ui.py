@@ -360,6 +360,86 @@ class DebugUiTests(unittest.TestCase):
         self.assertEqual(self.pet.scale_percent, 125)
         self.assertEqual(self.pet.expression, "thinking")
 
+    def test_inspector_mode_prioritizes_perception_drops_remote_tab_and_opens_settings(self):
+        from desktop_pet.perception.settings import CameraSettings, PerceptionSettings
+        from PySide6.QtGui import QImage
+
+        class FakeVisualController(QObject):
+            settings_changed = Signal(object)
+            status_changed = Signal(str)
+            details_changed = Signal(object)
+            preview_changed = Signal(QImage)
+            history_changed = Signal(object)
+            runtime_changed = Signal(object)
+            paused_changed = Signal(bool)
+
+            def __init__(self, settings_obj):
+                super().__init__()
+                self.settings = settings_obj
+                self.status = "待命"
+                self.details = {}
+                self.history = []
+                self.preview = QImage()
+                self.busy = False
+                self.paused = False
+                self._closed = False
+                self._local_observation_pending = False
+                self.comment_available = False
+
+            def runtime_snapshot(self):
+                return {}
+
+            def cancel_local_observation(self):
+                self._local_observation_pending = False
+
+            def begin_local_observation(self):
+                return False
+
+            def available_devices(self):
+                return []
+
+            def observe_now(self):
+                return False
+
+            def comment_current_preview(self):
+                return False
+
+            def update_settings(self, settings_obj):
+                self.settings = settings_obj
+                return True
+
+            def reset_session(self):
+                pass
+
+        perception = FakeVisualController(PerceptionSettings())
+        camera = FakeVisualController(CameraSettings())
+        opened = []
+        inspector = DebugPanel(
+            self.pet, self.settings, self.chat,
+            perception_controller=perception,
+            camera_controller=camera,
+            remote_controller=object(),
+            open_settings_page=lambda section="general": opened.append(section),
+        )
+        try:
+            self.assertEqual(inspector.findChild(QLabel, "title").text(), "感知与决策透视台")
+            self.assertIsNone(inspector.remote_panel)
+            self.assertIs(inspector.tabs.currentWidget(), inspector.perception_panel)
+            self.assertIsNotNone(inspector.camera_panel)
+            self.assertIsNotNone(inspector.diagnostic_tabs)
+            self.assertEqual(inspector.tabs.count(), 3)
+            btn = inspector.findChild(QPushButton, "openSettingsPageButton")
+            self.assertIsNotNone(btn)
+            btn.click()
+            self.assertEqual(opened, ["general"])
+            inspector.show_chat_tab()
+            self.assertIs(inspector.tabs.currentWidget(), inspector._diagnostic_tab_widget)
+            self.assertIs(inspector.diagnostic_tabs.currentWidget(), inspector.chat_panel)
+        finally:
+            inspector.hide()
+            inspector.deleteLater()
+            self.app.processEvents()
+
 
 if __name__ == "__main__":
     unittest.main()

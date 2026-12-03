@@ -25,6 +25,17 @@ test('only the explicitly attached current image becomes an SDK image block', ()
   assert.equal(promptBlocks(input).length, 2);
 });
 
+test('resuming includes only explicitly supplied intervening ordinary turns', () => {
+  const input = frame();
+  input.storage.session_id = 'saved';
+  input.context.messages = [{ role: 'user', content: 'OLD_ACTION' }];
+  input.context.resume_messages = [{ role: 'assistant', content: '写作改为47分钟' }];
+  const blocks = promptBlocks(input);
+  assert.ok(blocks[0].text.includes('写作改为47分钟'));
+  assert.ok(!JSON.stringify(blocks).includes('OLD_ACTION'));
+  assert.equal(blocks.at(-1).text, input.task);
+});
+
 test('uploaded document is current-turn data and does not replace the user task', () => {
   const input = frame();
   const file = { path: resolve('workspace/.aura-attachments/document.txt'), name: 'document.txt', size: 3,

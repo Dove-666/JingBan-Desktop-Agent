@@ -6,12 +6,13 @@ screen image, credential, or Mem0 implementation belongs in this module.
 
 from __future__ import annotations
 
+from collections import Counter
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import re
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import sqlite3
 import threading
 from typing import Iterator
@@ -23,6 +24,9 @@ from ..chat_files import checked_file_metadata
 from ..agents.service import _ERROR_MESSAGES as AGENT_ERRORS
 from ..execution_trace import normalize_execution, merge_execution, interrupted_execution
 from ..agent_presentation import AGENT_ACTIVITY, public_agent_trace_sql
+from ..perception.adaptive_engine import (
+    APP_CATEGORIES, FEEDBACK_REWARDS, InteractionPreference, classify_app_category, update_preference,
+)
 
 
 SCHEMA_VERSION = 3
@@ -274,8 +278,52 @@ class ConversationStore:
                     self._migrate_v3(connection)
                     connection.execute("PRAGMA user_version = 3")
                 self._migrate_remote_sync(connection)
+                self._migrate_interaction_preferences(connection)
             # Only advertise initialization after the migration commits.
             self._initialized = True
+
+    @staticmethod
+    def _migrate_interaction_preferences(connection: sqlite3.Connection) -> None:
+        """Additive host-local preference weights for adaptive proactive decisions."""
+        connection.execute("""CREATE TABLE IF NOT EXISTS interaction_preferences (
+            app_category TEXT NOT NULL CHECK(app_category IN
+                ('coding','writing','reading','media','meeting_or_fullscreen','other')),
+            event_kind TEXT NOT NULL CHECK(length(trim(event_kind)) > 0),
+            ema_reward REAL NOT NULL DEFAULT 0.0 CHECK(ema_reward BETWEEN -1.0 AND 1.0),
+            trial_count INTEGER NOT NULL DEFAULT 0 CHECK(trial_count >= 0),
+            importance_offset REAL NOT NULL DEFAULT 0.0 CHECK(importance_offset BETWEEN -0.15 AND 0.25),
+            cooldown_multiplier REAL NOT NULL DEFAULT 1.0 CHECK(cooldown_multiplier BETWEEN 0.7 AND 3.0),
+            updated_at TEXT NOT NULL,
+            PRIMARY KEY(app_category, event_kind)
+        )""")
+
+        connection.execute("""CREATE TABLE IF NOT EXISTS app_snoozes (
+            app_name TEXT PRIMARY KEY, expires_at TEXT NOT NULL)""")
+
+    @staticmethod
+    def _app_key(app_name):
+        return PureWindowsPath(_text(app_name)).name.strip().casefold()[:255]
+
+    def list_app_snoozes(self):
+        with self._connection() as connection:
+            return dict(connection.execute("SELECT app_name, expires_at FROM app_snoozes WHERE expires_at > ?", (_now(),)))
+
+    def get_app_snooze(self, app_name):
+        if not isinstance(app_name, str) or not app_name.strip():
+            return None
+        with self._connection() as connection:
+            row = connection.execute("SELECT expires_at FROM app_snoozes WHERE app_name=? AND expires_at>?",
+                                     (self._app_key(app_name), _now())).fetchone()
+            return row[0] if row else None
+
+    def clear_app_snooze(self, app_name):
+        with self._connection() as connection:
+            return connection.execute("DELETE FROM app_snoozes WHERE app_name=?", (self._app_key(app_name),)).rowcount
+
+    def delete_interaction_preference(self, app_category, event_kind):
+        with self._connection() as connection:
+            return connection.execute("DELETE FROM interaction_preferences WHERE app_category=? AND event_kind=?",
+                                      (app_category, event_kind)).rowcount
 
     @staticmethod
     def _migrate_remote_sync(connection: sqlite3.Connection) -> None:
@@ -849,7 +897,7 @@ class ConversationStore:
             return result
 
     def complete_request(self, conversation_id: str, user_message_id: str, content: str,
-                         *, emotion: str = "neutral", execution=None, artifact_refs=()) -> dict:
+                         *, emotion: str = "neutral", execution=None, artifact_refs=(), delivery=None) -> dict:
         """Save the assistant turn and complete its user turn in one transaction.
 
         A disk failure cannot leave a reply with a retryable user turn. Replaying
@@ -887,6 +935,8 @@ class ConversationStore:
             if execution is not None:
                 metadata["execution"] = merge_execution(metadata.get("execution"), execution)
             assistant_metadata = {"emotion": emotion, "reply_to": user_message_id}
+            if delivery is not None:
+                assistant_metadata["delivery"] = delivery
             if artifact_refs:
                 assistant_metadata["artifact_refs"] = list(dict.fromkeys(artifact_refs))
             if metadata.get("execution_mode") == "agent":
@@ -912,6 +962,82 @@ class ConversationStore:
                     AND m.conversation_id = e.conversation_id
                 WHERE e.id = ? AND e.conversation_id = ?""", (event_id, conversation_id)).fetchone())
 
+    def update_screen_event_proposal_status(
+        self,
+        conversation_id: str,
+        message_id: str,
+        status: str,
+        *,
+        resolved_at: str | None = None,
+        linked_user_message_id: str | None = None,
+        user_turn: dict | None = None,
+    ) -> dict | None:
+        """Atomically transition a pending screen proposal to a resolved state."""
+        _identifier(conversation_id)
+        _identifier(message_id)
+        if not isinstance(status, str) or status not in {"accepted_agent", "accepted_explain", "dismissed", "snoozed", "less_often"}:
+            raise StoreError("主动提案状态无效。")
+        if linked_user_message_id is not None:
+            _identifier(linked_user_message_id)
+        timestamp = _text(resolved_at) if resolved_at is not None else _now()
+        with self._connection() as connection:
+            # A gesture should return promptly if another process holds the archive lock.
+            connection.execute("PRAGMA busy_timeout = 250")
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT screen_event_id FROM messages WHERE id = ? AND conversation_id = ?",
+                (message_id, conversation_id),
+            ).fetchone()
+            if row is None or not row["screen_event_id"]:
+                return None
+            event = _decoded(connection.execute(
+                "SELECT * FROM screen_events WHERE id = ? AND conversation_id = ?",
+                (row["screen_event_id"], conversation_id),
+            ).fetchone())
+            if event is None or event["source_kind"] != "screen":
+                return None
+            metadata = dict(event.get("metadata") or {})
+            proposal = metadata.get("proposal")
+            if not isinstance(proposal, dict) or proposal.get("status", "pending") != "pending":
+                return None
+            if user_turn is not None:
+                if (status not in {"accepted_agent", "accepted_explain"} or user_turn["id"] != linked_user_message_id
+                        or user_turn["conversation_id"] != conversation_id or user_turn["role"] != "user"):
+                    raise StoreError("提案与任务消息不匹配。")
+                connection.execute("""INSERT INTO messages (id, conversation_id, role, content, created_at, source, metadata)
+                    VALUES (?, ?, 'user', ?, ?, 'user', ?)""", (linked_user_message_id, conversation_id,
+                    _text(user_turn["content"]), user_turn["created_at"], _metadata(user_turn["metadata"])))
+                self._touch(connection, conversation_id, user_turn["created_at"])
+            preference, expires = None, None
+            if status == "snoozed":
+                app = self._app_key(event["app_name"])
+                if not app:
+                    raise StoreError("此次事件缺少应用信息。")
+                expires = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat(timespec="microseconds")
+                connection.execute("""INSERT INTO app_snoozes VALUES (?,?) ON CONFLICT(app_name)
+                    DO UPDATE SET expires_at=excluded.expires_at""", (app, expires))
+            else:
+                action = {"accepted_agent":"accept_agent", "accepted_explain":"accept_explain",
+                          "dismissed":"dismiss", "less_often":"mute_similar"}[status]
+                trace = metadata.get("decision_trace") or {}
+                category = trace.get("app_category")
+                if category not in APP_CATEGORIES:
+                    category = classify_app_category(event["app_name"], event["context_summary"])
+                preference = self._feedback_in_transaction(connection, category,
+                    (event["event_type"] or "other")[:40], action, timestamp)
+            updated_proposal = dict(proposal)
+            updated_proposal["status"] = status
+            updated_proposal["resolved_at"] = timestamp
+            if linked_user_message_id is not None:
+                updated_proposal["linked_user_message_id"] = linked_user_message_id
+            metadata["proposal"] = updated_proposal
+            connection.execute(
+                "UPDATE screen_events SET metadata = ? WHERE id = ? AND conversation_id = ?",
+                (_metadata(metadata), event["id"], conversation_id),
+            )
+            event.update(metadata=metadata, message_id=message_id, updated_preference=preference, snoozed_until=expires)
+            return event
+
     def recent_screen_events(self, conversation_id: str, query: str = "", limit: int = 3) -> list[dict]:
         _identifier(conversation_id)
         _text(query, allow_empty=True)
@@ -923,16 +1049,156 @@ class ConversationStore:
             rows = connection.execute("""SELECT e.*, m.id AS message_id, m.content AS comment
                 FROM screen_events e JOIN messages m ON m.screen_event_id = e.id
                     AND m.conversation_id = e.conversation_id
-                WHERE e.conversation_id = ? ORDER BY aura_timestamp(e.observed_at) DESC, e.rowid DESC LIMIT 30""",
+                WHERE e.conversation_id = ? ORDER BY aura_timestamp(e.observed_at) DESC, e.rowid DESC LIMIT 250""",
                 (conversation_id,)).fetchall()
             events = [_decoded(row) for row in rows]
-            words = [word.casefold() for word in query.split() if len(word) >= 2]
+            tokens = re.findall(r"[a-z0-9_.+-]{2,}|[\u3400-\u9fff]{2,}", query.casefold()[:2000])
+            words = {w for w in tokens if w not in {"刚才", "之前", "看到", "那个", "一下", "怎么"}}
+            for token in tokens:
+                if ord(token[0]) >= 0x3400:
+                    words.update(token[i:i+2] for i in range(len(token)-1)
+                                 if token[i:i+2] not in {"刚才", "之前", "看到", "那个", "一下", "怎么"})
             if words:
-                scored = [(sum(word in (event["context_summary"] + " " + event["comment"]).casefold()
-                               for word in words), index, event) for index, event in enumerate(events)]
+                documents = [(event["context_summary"] + " " + event["comment"] + " " + event["app_name"]).casefold()
+                             for event in events]
+                hits = [{word for word in words if word in document} for document in documents]
+                # Rare terms (e.g. 模块) identify a specific incident; common words mostly preserve recency.
+                counts = Counter(word for matched in hits for word in matched)
+                scored = [(sum((1 + min(8, len(word))) / counts[word] for word in matched), index, event)
+                          for index, (matched, event) in enumerate(zip(hits, events))]
                 if any(score for score, _, _ in scored):
                     events = [event for _, _, event in sorted(scored, key=lambda item: (-item[0], item[1]))]
             return events[:limit]
+
+    @staticmethod
+    def _preference_dict(row: sqlite3.Row | None) -> dict | None:
+        if row is None:
+            return None
+        return {
+            "app_category": row["app_category"],
+            "event_kind": row["event_kind"],
+            "ema_reward": float(row["ema_reward"]),
+            "trial_count": int(row["trial_count"]),
+            "importance_offset": float(row["importance_offset"]),
+            "cooldown_multiplier": float(row["cooldown_multiplier"]),
+            "updated_at": row["updated_at"],
+        }
+
+    def get_interaction_preference(self, app_category: str, event_kind: str) -> dict | None:
+        if app_category not in APP_CATEGORIES:
+            raise StoreError("应用类别无效。")
+        clean_kind = _text(event_kind)[:40]
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT * FROM interaction_preferences WHERE app_category = ? AND event_kind = ?",
+                (app_category, clean_kind),
+            ).fetchone()
+            return self._preference_dict(row)
+
+    def list_interaction_preferences(self) -> list[dict]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT * FROM interaction_preferences ORDER BY trial_count DESC, updated_at DESC"
+            ).fetchall()
+            return [self._preference_dict(row) for row in rows]
+
+    def upsert_interaction_preference(
+        self,
+        app_category: str,
+        event_kind: str,
+        *,
+        ema_reward: float,
+        trial_count: int,
+        importance_offset: float,
+        cooldown_multiplier: float,
+        updated_at: str | None = None,
+    ) -> dict:
+        if app_category not in APP_CATEGORIES:
+            raise StoreError("应用类别无效。")
+        clean_kind = _text(event_kind)[:40]
+        if (isinstance(trial_count, bool) or not isinstance(trial_count, int) or trial_count < 0
+                or not -1.0 <= ema_reward <= 1.0
+                or not -0.15 <= importance_offset <= 0.25
+                or not 0.7 <= cooldown_multiplier <= 3.0):
+            raise StoreError("交互偏好参数超出有效范围。")
+        timestamp = _text(updated_at) if updated_at is not None else _now()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("""INSERT INTO interaction_preferences
+                (app_category, event_kind, ema_reward, trial_count, importance_offset, cooldown_multiplier, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(app_category, event_kind) DO UPDATE SET
+                    ema_reward = excluded.ema_reward,
+                    trial_count = excluded.trial_count,
+                    importance_offset = excluded.importance_offset,
+                    cooldown_multiplier = excluded.cooldown_multiplier,
+                    updated_at = excluded.updated_at""", (
+                app_category, clean_kind, float(ema_reward), trial_count,
+                float(importance_offset), float(cooldown_multiplier), timestamp,
+            ))
+            row = connection.execute(
+                "SELECT * FROM interaction_preferences WHERE app_category = ? AND event_kind = ?",
+                (app_category, clean_kind),
+            ).fetchone()
+            return self._preference_dict(row)
+
+    def record_interaction_feedback(
+        self,
+        app_category: str,
+        event_kind: str,
+        feedback_type: str,
+        *,
+        updated_at: str | None = None,
+    ) -> dict:
+        if app_category not in APP_CATEGORIES or feedback_type not in FEEDBACK_REWARDS:
+            raise StoreError("交互反馈参数无效。")
+        clean_kind = _text(event_kind)[:40]
+        timestamp = _text(updated_at) if updated_at is not None else _now()
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            return self._feedback_in_transaction(connection, app_category, clean_kind, feedback_type, timestamp)
+
+    def _feedback_in_transaction(self, connection, app_category, clean_kind, feedback_type, timestamp):
+        existing = connection.execute(
+            "SELECT * FROM interaction_preferences WHERE app_category = ? AND event_kind = ?",
+            (app_category, clean_kind),
+        ).fetchone()
+        current = (
+            InteractionPreference(
+                app_category=existing["app_category"],
+                event_kind=existing["event_kind"],
+                ema_reward=float(existing["ema_reward"]),
+                trial_count=int(existing["trial_count"]),
+                importance_offset=float(existing["importance_offset"]),
+                cooldown_multiplier=float(existing["cooldown_multiplier"]),
+                updated_at=existing["updated_at"],
+            )
+            if existing is not None else None
+        )
+        updated = update_preference(current, app_category, clean_kind, feedback_type, updated_at=timestamp)
+        connection.execute("""INSERT INTO interaction_preferences
+            (app_category, event_kind, ema_reward, trial_count, importance_offset, cooldown_multiplier, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(app_category, event_kind) DO UPDATE SET
+                ema_reward = excluded.ema_reward,
+                trial_count = excluded.trial_count,
+                importance_offset = excluded.importance_offset,
+                cooldown_multiplier = excluded.cooldown_multiplier,
+                updated_at = excluded.updated_at""", (
+            updated.app_category, updated.event_kind, updated.ema_reward, updated.trial_count,
+            updated.importance_offset, updated.cooldown_multiplier, updated.updated_at,
+        ))
+        row = connection.execute(
+            "SELECT * FROM interaction_preferences WHERE app_category = ? AND event_kind = ?",
+            (app_category, clean_kind),
+        ).fetchone()
+        return self._preference_dict(row)
+
+    def reset_interaction_preferences(self) -> int:
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            cursor = connection.execute("DELETE FROM interaction_preferences")
+            return int(cursor.rowcount)
 
     def rename_conversation(self, conversation_id: str, title: str) -> None:
         _identifier(conversation_id)

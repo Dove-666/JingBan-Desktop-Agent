@@ -45,7 +45,7 @@ class MainActivity : ComponentActivity() {
                 try {
                     artifactDestination.launch(Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
                         .setType(mime).putExtra(Intent.EXTRA_TITLE, name))
-                } catch (_: Exception) { model.finishArtifactSave(null) }
+                } catch (_: Exception) { model.finishArtifactSave(null, pickerUnavailable = true) }
             }
         }
     } }

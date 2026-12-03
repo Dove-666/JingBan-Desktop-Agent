@@ -121,21 +121,19 @@ class ArchiveCommitDrainReviewTests(unittest.TestCase):
             root=Path(d);archive=ConversationStore(root/"archive.sqlite3");cid=str(uuid4())
             archive.append_message(cid,"user","OWNED_ARCHIVED_MESSAGE","user",message_id=str(uuid4()))
             settings=isolated_settings(root/"settings.ini",MemoryCredentialBackend())
-            with patch("desktop_pet.chat_controller.capture_execution_runtime",side_effect=AssertionError("No production execution config")),\
-                 patch("desktop_pet.chat_controller.capture_office_runtime",side_effect=AssertionError("No production office config")):
-                chat=ChatController(settings,store=archive,metadata_client_factory=lambda:None)
-                self.assertTrue(chat.open_conversation(cid));self.pump(lambda:not chat.history_loading)
-                self.pump(lambda:QThreadPool.globalInstance().activeThreadCount()==0 and not chat._runner._tasks)
-                side=LocalDraftStore(root/"drafts.sqlite3");identity=archive_identity_reader(archive);threads=[]
-                def reader(target):threads.append(threading.get_ident());return identity(target)
-                owner=LocalDraftOwner(side,identity_reader=reader);chat._local_draft_owner=owner
-                self.assertTrue(owner._loaded.wait(2));owner.set_text(cid,"OWNED_UNSENT_DRAFT")
-                self.assertTrue(owner.wait(owner.flush(),2))
-                try:yield root,archive,chat,owner,side,cid,threads
-                finally:
-                    chat.shutdown();QThreadPool.globalInstance().waitForDone(3000)
-                    owner.shutdown(2);self.assertTrue(owner._stopped.is_set())
-                    chat.deleteLater();self.app.processEvents()
+            chat=ChatController(settings,store=archive,metadata_client_factory=lambda:None)
+            self.assertTrue(chat.open_conversation(cid));self.pump(lambda:not chat.history_loading)
+            self.pump(lambda:QThreadPool.globalInstance().activeThreadCount()==0 and not chat._runner._tasks)
+            side=LocalDraftStore(root/"drafts.sqlite3");identity=archive_identity_reader(archive);threads=[]
+            def reader(target):threads.append(threading.get_ident());return identity(target)
+            owner=LocalDraftOwner(side,identity_reader=reader);chat._local_draft_owner=owner
+            self.assertTrue(owner._loaded.wait(2));owner.set_text(cid,"OWNED_UNSENT_DRAFT")
+            self.assertTrue(owner.wait(owner.flush(),2))
+            try:yield root,archive,chat,owner,side,cid,threads
+            finally:
+                chat.shutdown();QThreadPool.globalInstance().waitForDone(3000)
+                owner.shutdown(2);self.assertTrue(owner._stopped.is_set())
+                chat.deleteLater();self.app.processEvents()
 
     def boundary(self,action,after_commit):
         with self.owned_chat() as (root,archive,chat,owner,side,cid,threads):

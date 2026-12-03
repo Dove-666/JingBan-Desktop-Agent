@@ -7,8 +7,11 @@ import unittest
 from PySide6.QtGui import QColor, QImage
 
 from desktop_pet.perception.change_detector import ChangeDetector
+from desktop_pet.perception.context_analyzer import SuggestedAction
 from desktop_pet.perception.event_deduplicator import EventDeduplicator
-from desktop_pet.perception.proactive_agent import Decision, ProactiveAgent
+from desktop_pet.perception.proactive_agent import (
+    PROPOSE_CONFIDENCE, PROPOSE_IMPORTANCE, Decision, ProactiveAgent,
+)
 from desktop_pet.perception.settings import PerceptionSettings
 
 
@@ -29,8 +32,8 @@ class PerceptionSettingsTests(unittest.TestCase):
     def test_requested_screen_defaults_retain_privacy_filters(self):
         settings = PerceptionSettings()
         settings.validate()
-        self.assertTrue(settings.enabled)
-        self.assertTrue(settings.allow_remote)
+        self.assertFalse(settings.enabled)
+        self.assertFalse(settings.allow_remote)
         self.assertEqual((settings.observation_interval_seconds, settings.analysis_interval_seconds,
                           settings.change_threshold, settings.speech_cooldown_seconds,
                           settings.max_speeches_per_hour, settings.idle_pause_seconds),
@@ -347,6 +350,94 @@ class ProactiveAgentTests(unittest.TestCase):
         before = dict(vars(source))
         self.assertEqual(self.agent.decide(source, 0, self.settings).action, "speak")
         self.assertEqual(vars(source), before)
+
+    def test_propose_decision_threshold_fallback_and_quota_consumption(self):
+        valid_action = SuggestedAction(
+            intent="diagnose_error",
+            title="排查并修复缺失模块",
+            draft_prompt="检查当前项目的 Python 依赖环境。",
+            risk_hint="可能读取项目配置文件",
+        )
+        for kind in ("error", "work"):
+            with self.subTest(kind=kind):
+                source = event(
+                    kind=kind,
+                    importance=PROPOSE_IMPORTANCE,
+                    confidence=PROPOSE_CONFIDENCE,
+                    suggested_action=valid_action,
+                )
+                self.assertEqual(
+                    self.agent.decide(source, 0, self.settings),
+                    Decision("propose", "proactive_proposal"),
+                )
+
+        # Confidence between 0.60 and 0.69 falls back to ordinary speak instead of propose.
+        mid_confidence = event(
+            kind="error",
+            importance=0.85,
+            confidence=0.65,
+            suggested_action=valid_action,
+        )
+        self.assertEqual(
+            self.agent.decide(mid_confidence, 0, self.settings),
+            Decision("speak", "important_event"),
+        )
+
+        # Missing/invalid suggested_action or disallowed kind falls back to speak/motion/quiet.
+        self.assertEqual(
+            self.agent.decide(event(kind="error", importance=0.85, confidence=0.9, suggested_action=None),
+                              0, self.settings),
+            Decision("speak", "important_event"),
+        )
+        self.assertEqual(
+            self.agent.decide(event(kind="media", importance=0.85, confidence=0.9, suggested_action=valid_action),
+                              0, self.settings),
+            Decision("speak", "companion_event"),
+        )
+        bad_intent = replace(valid_action, intent="unknown_tool")
+        self.assertEqual(
+            self.agent.decide(event(kind="error", importance=0.85, confidence=0.9, suggested_action=bad_intent),
+                              0, self.settings),
+            Decision("speak", "important_event"),
+        )
+        self.assertEqual(
+            self.agent.decide(event(kind="error", importance=0.49, confidence=0.95, suggested_action=valid_action),
+                              0, self.settings),
+            Decision("motion", "low_importance"),
+        )
+        for edge_importance in (0.50, 0.60):
+            with self.subTest(edge_importance=edge_importance):
+                self.assertEqual(
+                    self.agent.decide(
+                        event(kind="error", importance=edge_importance, confidence=0.95, suggested_action=valid_action),
+                        0, self.settings,
+                    ),
+                    Decision("propose", "proactive_proposal"),
+                )
+        self.assertEqual(
+            self.agent.decide(event(kind="error", importance=0.2, confidence=0.9, suggested_action=valid_action),
+                              0, self.settings),
+            Decision("motion", "low_importance"),
+        )
+
+        # Busy/idle guards still suppress proposals.
+        eligible = event(kind="error", importance=0.85, confidence=0.9, suggested_action=valid_action)
+        self.assertEqual(self.agent.decide(eligible, 0, self.settings, busy=True), Decision("quiet", "user_busy"))
+        self.assertEqual(self.agent.decide(eligible, 0, self.settings, idle_seconds=600),
+                         Decision("quiet", "user_idle"))
+
+        # Recording a propose decision consumes cooldown and hourly speech budget.
+        limited = replace(self.settings, max_speeches_per_hour=2, speech_cooldown_seconds=60)
+        first = self.agent.decide(eligible, 0, limited)
+        self.assertEqual(first, Decision("propose", "proactive_proposal"))
+        self.agent.record(first, 0)
+        self.assertEqual(self.agent.decide(eligible, 59, limited), Decision("motion", "cooldown"))
+        second = self.agent.decide(eligible, 60, limited)
+        self.assertEqual(second, Decision("propose", "proactive_proposal"))
+        self.agent.record(second, 60)
+        self.assertEqual(self.agent.decide(eligible, 120, limited), Decision("motion", "hourly_limit"))
+        self.assertEqual(self.agent.decide(eligible, 3600, limited), Decision("propose", "proactive_proposal"))
+
 
 
 if __name__ == "__main__":

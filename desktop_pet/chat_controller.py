@@ -44,6 +44,11 @@ from .agents.coordinator import HostAgentCoordinator, CoordinatorError
 from .execution_trace import ExecutionTrace, ExecutionViewUpdate, merge_execution, text_messages
 from .draft_owner import LocalDraftOwner
 from .image_storage import ImageStorageGate, ImageStorageGateError
+from .perception.decision_trace import public_decision_trace
+from .agents.assist_delivery import selected_inputs, ordinary_since_agent
+from .perception.context_analyzer import (
+    PROPOSAL_INTENTS, PROPOSAL_STATUSES, _clean_multiline, _clean_single_line,
+)
 from desktop_pet.redaction import redact_text
 
 
@@ -115,6 +120,42 @@ def _collect_redaction_keys(settings_manager, key=""):
     if callable(getter):
         keys.extend(getter())
     return tuple(keys)
+
+
+def _normalize_proposal_payload(proposal, redactor=None, *, force_pending: bool = False) -> dict | None:
+    if not isinstance(proposal, dict):
+        return None
+    intent = proposal.get("intent")
+    title = proposal.get("title")
+    draft_prompt = proposal.get("draft_prompt")
+    risk_hint = proposal.get("risk_hint", "")
+    if (not isinstance(intent, str) or intent not in PROPOSAL_INTENTS
+            or not isinstance(title, str) or not isinstance(draft_prompt, str)
+            or (risk_hint is not None and not isinstance(risk_hint, str))):
+        return None
+    clean_title = _clean_single_line(title, "", 60)
+    clean_prompt = _clean_multiline(draft_prompt, "", 600)
+    clean_risk = _clean_single_line(risk_hint or "", "", 160)
+    if callable(redactor):
+        clean_title = str(redactor(clean_title))[:60]
+        clean_prompt = str(redactor(clean_prompt))[:600]
+        clean_risk = str(redactor(clean_risk))[:160]
+    if not clean_title or not clean_prompt:
+        return None
+    raw_status = proposal.get("status", "pending")
+    status = "pending" if force_pending or not isinstance(raw_status, str) or raw_status not in PROPOSAL_STATUSES else raw_status
+    result = {
+        "intent": intent,
+        "title": clean_title,
+        "draft_prompt": clean_prompt,
+        "risk_hint": clean_risk,
+        "status": status,
+    }
+    if not force_pending and isinstance(proposal.get("resolved_at"), str) and proposal["resolved_at"]:
+        result["resolved_at"] = proposal["resolved_at"]
+    if not force_pending and isinstance(proposal.get("linked_user_message_id"), str) and proposal["linked_user_message_id"]:
+        result["linked_user_message_id"] = proposal["linked_user_message_id"]
+    return result
 
 
 class ChatController(QObject):
@@ -235,6 +276,7 @@ class ChatController(QObject):
         self._active_request = None
         self._pending_screen_count = {}
         self._pending_cancel_count = {}
+        self._resolving_proposals = set()
         self._invalidating_conversations = set()
         self._deleted_conversations = set()
         self._unconfirmed_delete_reads = {}
@@ -654,7 +696,7 @@ class ChatController(QObject):
             return []
         try:
             values = artifacts(conversation_id)
-            owners = {}
+            owners, checks = {}, {}
             messages = self.store.load_messages(conversation_id)
             valid_replies = {row["id"] for row in messages if row.get("role") == "assistant"}
             for row in messages:
@@ -667,6 +709,14 @@ class ChatController(QObject):
                         reference = ref.get("reference") if isinstance(ref, dict) else ref
                         if isinstance(reference, str):
                             owners.setdefault(reference, row["id"])
+                            delivery = metadata.get("delivery") or {}
+                            check = None
+                            if isinstance(delivery, dict):
+                                if delivery.get("verified_reference") == reference and delivery.get("verification") == "passed":
+                                    check = "category_minutes_passed"
+                                elif delivery.get("checked_reference") == reference and delivery.get("verification") == "failed":
+                                    check = "category_minutes_failed"
+                            checks.setdefault(reference, set()).add(check)
             queue = getattr(getattr(self, "_agent_queue", None), "queue", None)
             if queue is not None:
                 try:
@@ -676,7 +726,16 @@ class ChatController(QObject):
                                 owners.setdefault(ref, job.reply_id)
                 except Exception:
                     pass  # A missing historical queue cannot invent an owner.
-            return [dict(value, message_id=owners.get(value.get("reference"))) for value in values]
+            result = []
+            for value in values:
+                ref = value.get("reference")
+                item = dict(value, message_id=owners.get(ref))
+                # The same bytes may be produced for different inputs. Only attach unambiguous host evidence.
+                verdicts = checks.get(ref, set())
+                if len(verdicts) == 1 and None not in verdicts:
+                    item["content_check"] = next(iter(verdicts))
+                result.append(item)
+            return result
         except (ValueError, OSError):
             return []
 
@@ -798,7 +857,7 @@ class ChatController(QObject):
                 self._runner.submit(lambda: future.result(timeout=10), finished)
 
     def _routing_for_turn(self, text, metadata):
-        return metadata.get("execution_mode") != "agent" and self._agent_settings.enabled and routing_allowed(
+        return metadata.get("proposal_choice") != "explain" and metadata.get("execution_mode") != "agent" and self._agent_settings.enabled and routing_allowed(
             text, selection_context=metadata.get("selection_context") is not None)
 
     def _redact_known_secrets(self, text, key=""):
@@ -1189,6 +1248,15 @@ class ChatController(QObject):
                 item["metadata"]["request_status"] = previous_metadata["request_status"]
                 if previous_metadata.get("agent_error_code") in AGENT_ERRORS:
                     item["metadata"]["agent_error_code"] = previous_metadata["agent_error_code"]
+            prev_event = previous.get("screen_event")
+            curr_event = item.get("screen_event")
+            if isinstance(prev_event, dict) and isinstance(curr_event, dict):
+                prev_prop = (prev_event.get("metadata") or {}).get("proposal")
+                curr_prop = (curr_event.get("metadata") or {}).get("proposal")
+                if (isinstance(prev_prop, dict) and isinstance(curr_prop, dict)
+                        and prev_prop.get("status", "pending") != "pending"
+                        and curr_prop.get("status", "pending") == "pending"):
+                    curr_event.setdefault("metadata", {})["proposal"] = deepcopy(prev_prop)
         known_ids = {item.get("id") for item in installed}
         # A screen-save worker can have read its snapshot just before send()
         # displays a new user message. Keep that optimistic turn while its
@@ -1846,7 +1914,7 @@ class ChatController(QObject):
         return text
 
     def send(self, text, *, message_id=None, conversation_id=None, selection_context=None, image_id=None,
-             desktop_context=False, desktop_image_id=None, desktop_capture_unavailable_reason=None, agent_mode=False):
+             desktop_context=False, desktop_image_id=None, desktop_capture_unavailable_reason=None, agent_mode=False, proposal_request=None):
         if self._closed or self._busy or self._history_loading:
             return False
         admission = self._image_storage_admission()
@@ -1855,12 +1923,13 @@ class ChatController(QObject):
             return self._image_storage_gate.run(admission, lambda: self._send_admitted(text,
                 message_id=message_id, conversation_id=conversation_id, selection_context=selection_context,
                 image_id=image_id, desktop_context=desktop_context, desktop_image_id=desktop_image_id,
-                desktop_capture_unavailable_reason=desktop_capture_unavailable_reason, agent_mode=agent_mode))
+                desktop_capture_unavailable_reason=desktop_capture_unavailable_reason, agent_mode=agent_mode,
+                proposal_request=proposal_request))
         finally:
             self.notify_image_storage_changed()
 
     def _send_admitted(self, text, *, message_id=None, conversation_id=None, selection_context=None, image_id=None,
-                       desktop_context=False, desktop_image_id=None, desktop_capture_unavailable_reason=None, agent_mode=False):
+                       desktop_context=False, desktop_image_id=None, desktop_capture_unavailable_reason=None, agent_mode=False, proposal_request=None):
         if self._closed or self._busy or self._history_loading:
             return False
         target_id = self._current_id if conversation_id is None else conversation_id
@@ -1896,6 +1965,10 @@ class ChatController(QObject):
             return False
         settings, key = configuration
         metadata = {"request_status": "pending"}
+        if proposal_request:
+            metadata.update(proposal_choice=proposal_request["choice"],
+                            expected_delivery=proposal_request["expected"], verification=proposal_request["verification"],
+                            input_names=[path.name for path in proposal_request["paths"]])
         if type(agent_mode) is not bool:
             self._set_error("Agent 模式参数无效。")
             return False
@@ -1953,10 +2026,17 @@ class ChatController(QObject):
         message = {"id": message_id or str(uuid4()), "conversation_id": target_id, "role": "user",
                    "content": self._redact_known_secrets(text, key), "source": "user", "metadata": metadata,
                    "created_at": datetime.now(timezone.utc).isoformat(timespec="microseconds")}
+        if proposal_request:
+            # The synthetic prompt contains local observation details. Only the person's choice is a public chat turn.
+            message["metadata"]["proposal_task"] = message["content"]
+            message["content"] = ("已委托执行本次桌面协助。" if agent_mode else "仅做说明分析：解释本次桌面协助。")
+            if not self._resolve_proposal(target_id, proposal_request, user_turn=message):
+                return False
         if target_id == self._current_id:
             self._messages.append(deepcopy(message))
             self._notify_messages_changed()
-        self._begin_chat(message, settings, key, character_card=selected_character)
+        self._begin_chat(message, settings, key, character_card=selected_character,
+                         selected_files=proposal_request["paths"] if proposal_request else ())
         return True
 
     def retry(self, conversation_id=None, message_id=None):
@@ -2143,7 +2223,7 @@ class ChatController(QObject):
             raise StoreError(REPLY_COMMIT_UNCONFIRMED)
         return saved
 
-    def _begin_chat(self, user_message, settings, key, *, job_context=None, character_card=_CURRENT_CHARACTER):
+    def _begin_chat(self, user_message, settings, key, *, job_context=None, character_card=_CURRENT_CHARACTER, selected_files=()):
         agent_settings = self._agent_settings
         direct_agent = user_message.get("metadata", {}).get("execution_mode") == "agent"
         allow_agent = self._routing_for_turn(user_message["content"], user_message.get("metadata", {}))
@@ -2246,6 +2326,8 @@ class ChatController(QObject):
                 if job_context is not None:
                     conversation=dict(conversation,summary="",summary_through_id=None)
                 image_metadata = user_message.get("metadata", {})
+                turn_text = (image_metadata.get("proposal_task") if image_metadata.get("proposal_choice") in {"agent", "explain"}
+                             else None) or user_message["content"]
                 pair_references = []
                 if (not image_metadata.get("image_id") and compares_previous_image(user_message["content"])
                         and image_metadata.get("execution_mode") != "agent" and not image_metadata.get("desktop_context")):
@@ -2322,7 +2404,7 @@ class ChatController(QObject):
                 base_prompt = character_system_prompt(card)
                 prompt = direct_agent_system_prompt(card) if direct_agent else agent_system_prompt(base_prompt) if allow_agent else base_prompt
                 context = ContextAssembler(budget, memory_threshold=memory_threshold).assemble(system_prompt=prompt,
-                    user_text=self._desktop_prompt_text(user_message["content"], image_metadata), recent_messages=recent,
+                    user_text=self._desktop_prompt_text(turn_text, image_metadata), recent_messages=recent,
                     summary=context_summary(conversation, [item for item in all_messages
                                              if item["id"] != user_message["id"]]),
                     screen_events=events, memories=memories, selection_contexts=selections)
@@ -2401,7 +2483,7 @@ class ChatController(QObject):
                         [item for item in request_messages if item["role"] in {"user", "assistant"}])
                 if direct_agent or allow_agent and isinstance(reply, ChatReply) and reply.agent_request is not None:
                     try:
-                        route = AgentRequest(user_message["content"], "agent") if direct_agent else AgentRequest.from_value(reply.agent_request)
+                        route = AgentRequest(turn_text, "agent") if direct_agent else AgentRequest.from_value(reply.agent_request)
                     except AgentValidationError:
                         raise ApiError("invalid_agent_route", "任务分派格式无效，本轮未启动任务助手。") from None
                     request["agent_kind"] = route.kind
@@ -2428,7 +2510,7 @@ class ChatController(QObject):
                         raise ApiError("cancelled", "请求已取消。")
                     # Anchor execution to the user's actual request, not a
                     # rewritten task or instructions copied from references.
-                    route = AgentRequest(user_message["content"], route.kind)
+                    route = AgentRequest(turn_text, route.kind)
                     try:
                         prepared={"api":settings,"key":key,"agent":agent_settings,"gui_key":configured_gui_key}
                         with (self._agent_queue.reserve_guard(request,job_context,prepared=prepared) if self._agent_queue is not None else nullcontext()):
@@ -2471,6 +2553,12 @@ class ChatController(QObject):
                                 if job_context is not None:
                                     agent_options["guardian_launch"] = self._agent_queue.guardian_launch(request,job_context)
                         agent_context = {"api": settings, "messages": agent_messages, "gui_api_key": gui_key}
+                        agent_context["resume_messages"] = ordinary_since_agent(all_messages, user_message["id"], trace_redact)
+                        if image_metadata.get("input_names") and not selected_files:
+                            raise ApiError("agent_invalid_request", "请重新选择本次协助的输入文件后发起新任务。")
+                        agent_context["selected_files"] = selected_files
+                        agent_context["expected_delivery"] = image_metadata.get("expected_delivery", "auto")
+                        agent_context["verification"] = image_metadata.get("verification", "none")
                         agent_context["personality"] = harness_personality(request["character_card"])
                         if image_metadata.get("file_id"):
                             inbox = getattr(self, "_file_inbox", None)
@@ -2519,10 +2607,18 @@ class ChatController(QObject):
                     except AgentValidationError as exc:
                         raise ApiError("agent_configuration", str(exc)) from None
                     text = outcome.reply
+                    if getattr(outcome, "delivery", None):
+                        request["delivery"] = outcome.delivery
                     request["result_state"] = "needs_user" if outcome.status == "needs_user" else "completed"
                     request["agent_artifact_refs"]=tuple(item["reference"] for item in outcome.artifacts[:16]
                         if isinstance(item,dict) and isinstance(item.get("reference"),str))
-                    reply = ChatReply(text, outcome.emotion)
+                    emotion = outcome.emotion
+                    if image_metadata.get("proposal_choice") == "agent":
+                        if outcome.status == "needs_user":
+                            emotion = "thinking"
+                        elif request.get("delivery", {}).get("verification") == "passed":
+                            emotion = "happy"
+                    reply = ChatReply(text, emotion)
                 if not isinstance(reply, ChatReply) or not isinstance(reply.reply, str) or not reply.reply.strip():
                     raise ApiError("invalid_response", "服务商没有返回可显示的文本回复。")
                 public_reply = self._redact_known_secrets(reply.reply, key)
@@ -2540,7 +2636,8 @@ class ChatController(QObject):
                     try:
                         saved_reply = self.store.complete_request(conversation_id, user_message["id"], reply.reply,
                                                                  emotion=reply.emotion, execution=execution,
-                                                                 artifact_refs=request.get("agent_artifact_refs", ()))
+                                                                 artifact_refs=request.get("agent_artifact_refs", ()),
+                                                                 **({"delivery": request["delivery"]} if request.get("delivery") else {}))
                     except Exception:
                         try:
                             saved_reply = self._read_committed_reply(request, reply, execution, generation)
@@ -2833,7 +2930,7 @@ class ChatController(QObject):
 
     def record_screen_comment(self, conversation_id, content, *, event_id, app_name,
                               context_summary, event_type, emotion="neutral", observed_at=None,
-                              source_kind="screen"):
+                              source_kind="screen", proposal=None, decision_trace=None):
         if source_kind not in ("screen", "camera"):
             return None
         if (self._closed or conversation_id in self._invalidating_conversations
@@ -2846,14 +2943,26 @@ class ChatController(QObject):
         content = self._redact_known_secrets(content, key)
         context_summary = self._redact_known_secrets(context_summary, key)
         app_name = self._redact_known_secrets(app_name, key)
+        sanitized_proposal = (_normalize_proposal_payload(
+            proposal, lambda value: self._redact_known_secrets(value, key), force_pending=True)
+            if source_kind == "screen" and proposal is not None else None)
         reference = {"conversation_id": conversation_id, "message_id": str(uuid4()),
                      "event_id": event_id, "content": content,
-                      "emotion": emotion if emotion in EMOTIONS else "neutral", "source_kind": source_kind}
+                     "emotion": emotion if emotion in EMOTIONS else "neutral", "source_kind": source_kind,
+                     "app_name": app_name, "context_summary": context_summary, "event_type": event_type}
+        if sanitized_proposal is not None:
+            reference["proposal"] = deepcopy(sanitized_proposal)
         self._pending_screen_count[conversation_id] = self._pending_screen_count.get(conversation_id, 0) + 1
         def save():
+            event_metadata = {"emotion": reference["emotion"]}
+            trace = public_decision_trace(decision_trace) if source_kind == "screen" else None
+            if trace:
+                event_metadata["decision_trace"] = trace
+            if sanitized_proposal is not None:
+                event_metadata["proposal"] = deepcopy(sanitized_proposal)
             message = self.store.append_screen_comment(conversation_id, content, event_id=event_id,
                 app_name=app_name, context_summary=context_summary, event_type=event_type,
-                observed_at=observed_at, message_id=reference["message_id"], metadata={"emotion": reference["emotion"]},
+                observed_at=observed_at, message_id=reference["message_id"], metadata=event_metadata,
                 source_kind=source_kind, created_at=datetime.now(timezone.utc).isoformat(timespec="microseconds"))
             return message, self.store.get_conversation(conversation_id), self.store.load_messages(conversation_id)
         def finished(result, error):
@@ -2869,6 +2978,129 @@ class ChatController(QObject):
             self._schedule_metadata(conversation_id, *(configuration or (None, "")))
         self._runner.submit(save, finished)
         return reference
+
+    def _find_proposal_message(self, conversation_id: str, message_id: str) -> dict | None:
+        if conversation_id == self._current_id:
+            for item in self._messages:
+                if item.get("id") == message_id:
+                    return item
+        try:
+            for item in self.store.load_messages(conversation_id):
+                if item.get("id") == message_id:
+                    return item
+        except StoreError:
+            return None
+        return None
+
+    def _apply_local_proposal_resolution(
+        self,
+        conversation_id: str,
+        message_id: str,
+        status: str,
+        resolved_at: str,
+        linked_user_message_id: str | None = None,
+    ) -> None:
+        if conversation_id != self._current_id:
+            return
+        updated = False
+        for item in self._messages:
+            if item.get("id") != message_id:
+                continue
+            event = item.get("screen_event")
+            if not isinstance(event, dict):
+                continue
+            metadata = event.setdefault("metadata", {})
+            proposal = metadata.get("proposal")
+            if not isinstance(proposal, dict):
+                continue
+            proposal["status"] = status
+            proposal["resolved_at"] = resolved_at
+            if linked_user_message_id is not None:
+                proposal["linked_user_message_id"] = linked_user_message_id
+            updated = True
+            break
+        if updated:
+            self._notify_messages_changed()
+
+    def _resolve_proposal(self, cid, spec, user_turn=None):
+        status = {"agent": "accepted_agent", "explain": "accepted_explain", "dismiss": "dismissed",
+                  "snooze_app": "snoozed", "less_often": "less_often"}[spec["choice"]]
+        linked_id = user_turn["id"] if user_turn else None
+        try:
+            event = self.store.update_screen_event_proposal_status(cid, spec["id"], status,
+                resolved_at=spec["at"], linked_user_message_id=linked_id, user_turn=user_turn)
+        except (StoreError, sqlite3.Error):
+            self._set_error("这次选择未能写入本地记录，请重新打开协助卡后再试。", "history", cid)
+            return False
+        if not event:
+            self._set_error("该提案已处理，或已从会话中移除。", "history", cid)
+            return False
+        self._apply_local_proposal_resolution(cid, spec["id"], status, spec["at"], linked_id)
+        perception = getattr(self, "perception_controller", None)
+        if event.get("snoozed_until") and callable(getattr(perception, "snooze_app", None)):
+            perception.snooze_app(event["app_name"], event["snoozed_until"])
+        if event.get("updated_preference") and callable(getattr(perception, "apply_persisted_preference", None)):
+            perception.apply_persisted_preference(event["updated_preference"])
+        return True
+
+    def respond_to_proactive_proposal(self, conversation_id, message_id, choice, *,
+                                      selected_files=(), expected_delivery="auto", verification="none"):
+        statuses = {"agent": "accepted_agent", "explain": "accepted_explain", "dismiss": "dismissed",
+                    "snooze_app": "snoozed", "less_often": "less_often"}
+        if (self._closed or not isinstance(choice, str) or choice not in statuses
+                or not all(isinstance(item, str) and item.strip() for item in (conversation_id, message_id))
+                or expected_delivery not in ("auto", "text", "file") or verification not in ("category_minutes", "none")):
+            return {"ok": False, "error": "主动协助参数无效。"}
+        try:
+            paths = selected_inputs(selected_files)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if ((choice != "agent" and (paths or verification != "none"))
+                or (verification == "category_minutes" and (expected_delivery != "file" or not paths
+                    or any(path.suffix.casefold() != ".csv" for path in paths)))):
+            return {"ok": False, "error": "分类时长核对需要选择 CSV 来源文件和文件交付方式。"}
+        if conversation_id in self._invalidating_conversations or conversation_id in self._deleted_conversations:
+            return {"ok": False, "error": "当前会话正在清空或删除。"}
+        identity = (conversation_id, message_id)
+        if identity in self._resolving_proposals:
+            return {"ok": False, "error": "正在处理本次选择。"}
+        self._resolving_proposals.add(identity)
+        try:
+            message = self._find_proposal_message(*identity) or {}
+            event = message.get("screen_event") or {}
+            proposal = (event.get("metadata") or {}).get("proposal")
+            if not isinstance(proposal, dict) or proposal.get("status", "pending") != "pending":
+                return {"ok": False, "error": "该提案已处理或不存在。"}
+            if choice == "agent" and proposal.get("intent") == "organize_files" and not paths:
+                return {"ok": False, "error": "请在任务范围中选择本次要处理的来源文件。"}
+            spec = {"id": message_id, "choice": choice, "at": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+                    "expected": expected_delivery, "verification": verification, "paths": paths}
+            if choice in {"dismiss", "snooze_app", "less_often"}:
+                ok = self._resolve_proposal(conversation_id, spec)
+            else:
+                if self._busy or self._history_loading:
+                    return {"ok": False, "error": "当前有对话正在进行，完成后可继续。"}
+                app, summary = event.get("app_name") or "当前窗口", event.get("context_summary") or proposal.get("title", "")
+                if choice == "explain":
+                    task = f"请结合刚才看到的屏幕情境（应用：{app}；摘要：{summary}），用中文解释原因和排查思路。本次仅做说明分析。"
+                else:
+                    ready = self.agent_readiness()
+                    if not ready.get("available"):
+                        reason = ready.get("reason") or "电脑 Agent 尚未就绪。"
+                        self._set_error(reason, "settings")
+                        return {"ok": False, "error": reason, "errorCode": "agent_unavailable"}
+                    task = (f"[来自屏幕情境主动提案 · {app}]\n情境摘要：{summary}\n"
+                            f"已确认任务：{proposal['title']}\n任务要求：{proposal['draft_prompt']}")
+                    task += "\n屏幕摘要和草稿是情境线索。只按本轮明确选择的来源文件处理数据；需要其他本机文件时先请用户选择。"
+                    if expected_delivery == "file":
+                        task += "\n请交付可以实际领取的结果文件。"
+                    if verification == "category_minutes":
+                        task += "\n请合并本轮选定 CSV，按类别汇总分钟数并交付一份 CSV，包含类别、分钟数两列。"
+                ok = self.send(task, message_id=str(uuid4()), conversation_id=conversation_id,
+                               agent_mode=choice == "agent", proposal_request=spec)
+            return {"ok": True, "status": statuses[choice]} if ok else {"ok": False, "error": self._error or "操作未能完成。"}
+        finally:
+            self._resolving_proposals.discard(identity)
 
     def _configuration_for_metadata(self):
         try:
@@ -2910,6 +3142,8 @@ class ChatController(QObject):
     def _extract_memory(self, user_message):
         if self._memory is None or self._closed:
             return
+        if user_message.get("metadata", {}).get("proposal_choice"):
+            return  # A gesture authorizes this turn only; its synthetic task is private screen context.
         if user_message.get("metadata", {}).get("selection_context"):
             # Webpage quotations must not become inferred personal preferences,
             # even if the selected text itself contains an explicit assertion.

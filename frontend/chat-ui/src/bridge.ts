@@ -1,12 +1,74 @@
 import { useCallback, useEffect, useState } from 'react';
 
+export type ProactiveProposalIntent =
+  | 'diagnose_error'
+  | 'fix_issue'
+  | 'inspect_logs'
+  | 'organize_files'
+  | 'summarize_document'
+  | 'automate_task'
+  | 'research_topic'
+  | 'assist_work';
+
+export type ProactiveProposalStatus = 'pending' | 'accepted_agent' | 'accepted_explain' | 'dismissed' | 'snoozed' | 'less_often';
+export type ProposalChoice = 'agent' | 'explain' | 'dismiss' | 'snooze_app' | 'less_often';
+export type ExpectedDelivery = 'file' | 'text' | 'auto';
+export type DecisionTrace = {
+  manual?: boolean; action?: string; reason?: string; app_category?: string; event_kind?: string;
+  score?: number; threshold?: number; importance?: number; confidence?: number;
+  interruptibility?: number; preference?: number; cooldown_penalty?: number; grid_scores?: number[];
+};
+export type Delivery = {
+  expected: ExpectedDelivery; run: 'completed' | 'needs_user';
+  availability: 'available' | 'missing' | 'none' | 'partial';
+  verification: 'not_checked' | 'passed' | 'failed'; verified_reference?: string;
+  totals?: { category: string; minutes: number }[]; total_minutes?: number; category_count?: number;
+};
+
+export type ProactiveProposal = {
+  intent: ProactiveProposalIntent;
+  title: string;
+  draft_prompt: string;
+  risk_hint?: string;
+  status: ProactiveProposalStatus;
+  resolved_at?: string;
+  linked_user_message_id?: string;
+};
+
 export type ScreenEvent = {
   source_kind?: string;
   app_name?: string;
   observed_at?: string;
   event_type?: string;
   context_summary?: string;
+  proposal?: ProactiveProposal;
+  decision_trace?: DecisionTrace;
 };
+
+const PROPOSAL_INTENTS = new Set<string>([
+  'diagnose_error', 'fix_issue', 'inspect_logs', 'organize_files',
+  'summarize_document', 'automate_task', 'research_topic', 'assist_work',
+]);
+const PROPOSAL_STATUSES = new Set<string>(['pending', 'accepted_agent', 'accepted_explain', 'dismissed', 'snoozed', 'less_often']);
+
+export function normalizeProactiveProposal(value: unknown, sourceKind?: unknown): ProactiveProposal | undefined {
+  if (sourceKind === 'camera') return undefined;
+  const raw = objectValue(value);
+  if (!raw || typeof raw.intent !== 'string' || !PROPOSAL_INTENTS.has(raw.intent) ||
+      typeof raw.title !== 'string' || !raw.title.trim() ||
+      typeof raw.draft_prompt !== 'string' || !raw.draft_prompt.trim()) return undefined;
+  if (raw.status !== undefined && (typeof raw.status !== 'string' || !PROPOSAL_STATUSES.has(raw.status))) return;
+  const status = (raw.status ?? 'pending') as ProactiveProposalStatus;
+  return {
+    intent: raw.intent as ProactiveProposalIntent,
+    title: safeTraceText(raw.title).trim().slice(0, 60),
+    draft_prompt: safeTraceText(raw.draft_prompt).trim().slice(0, 600),
+    risk_hint: typeof raw.risk_hint === 'string' ? safeTraceText(raw.risk_hint).trim().slice(0, 160) : '',
+    status,
+    linked_user_message_id: typeof raw.linked_user_message_id === 'string' ? raw.linked_user_message_id : undefined,
+    ...(typeof raw.resolved_at === 'string' && raw.resolved_at ? { resolved_at: raw.resolved_at.slice(0, 64) } : {}),
+  };
+}
 
 export type ImageErrorCode = 'image_missing' | 'image_unavailable' | 'vision_rejected';
 export type ImageThumbnail = { src: string; width: number; height: number };
@@ -130,7 +192,8 @@ export type ChatMessage = {
   source?: string;
   screen_event?: ScreenEvent | null;
   metadata?: { request_status?: string; reply_to?: string | null; selection_context?: SelectionSource;
-    agent_error_code?: string; agent_error?: string;
+    agent_error_code?: string; agent_error?: string; delivery?: Delivery; artifact_refs?: string[];
+    input_names?: string[]; expected_delivery?: ExpectedDelivery; verification?: 'category_minutes' | 'none';
     image_id?: string; image_revision?: number; image_error?: ImageErrorCode; image_unavailable?: boolean;
     image_thumbnail?: ImageThumbnail; image_thumbnail_error?: string; execution?: ExecutionTrace;
     execution_context_digest?: string;
@@ -272,7 +335,13 @@ export function normalizeAgentInteraction(value: unknown, conversationId: unknow
   return result;
 }
 
-export type DispatchResult = { ok: boolean; error?: string; status?: 'saved' | 'cancelled' | 'failed' | 'busy' };
+export type DispatchResult = {
+  ok: boolean;
+  error?: string;
+  errorCode?: string;
+  status?: 'saved' | 'cancelled' | 'failed' | 'busy' | ProactiveProposalStatus;
+  scopeToken?: string; fileNames?: string[];
+};
 export type Dispatch = (action: string, payload?: Record<string, unknown>, callback?: (result: DispatchResult) => void) => boolean;
 
 type Bridge = {
@@ -305,16 +374,34 @@ const INITIAL: ChatState = {
 function normalizeChatState(value: Partial<ChatState>): ChatState {
   const userIds = new Set((value.messages || []).filter((message) => message.role === 'user' &&
     (!message.source || message.source === 'user') && typeof message.id === 'string' && message.id).map((message) => message.id));
-  const messages = (value.messages || []).map((message) => ({ ...message,
-    metadata: { ...message.metadata, execution: normalizeExecution(message.metadata?.execution),
-      ...(message.metadata?.reply_to !== undefined ? { reply_to: message.role === 'assistant' &&
-        (!message.source || message.source === 'assistant') && typeof message.metadata.reply_to === 'string' &&
-        userIds.has(message.metadata.reply_to) ? message.metadata.reply_to : null } : {}),
-      execution_context_digest: typeof message.metadata?.execution_context_digest === 'string' &&
-        /^[a-f0-9]{64}$/.test(message.metadata.execution_context_digest) ? message.metadata.execution_context_digest : undefined,
-      image_revision: normalizeImageRevision(message.metadata?.image_revision) ?? 0,
-      image_thumbnail: normalizeImageThumbnail(message.metadata?.image_thumbnail),
-      image_thumbnail_error: normalizeThumbnailError(message.metadata?.image_thumbnail_error) } }));
+  const messages = (value.messages || []).map((message) => {
+    const rawEvent = objectValue(message.screen_event);
+    const normalizedEvent = rawEvent ? {
+      source_kind: typeof rawEvent.source_kind === 'string' ? rawEvent.source_kind : undefined,
+      app_name: typeof rawEvent.app_name === 'string' ? rawEvent.app_name : undefined,
+      observed_at: typeof rawEvent.observed_at === 'string' ? rawEvent.observed_at : undefined,
+      event_type: typeof rawEvent.event_type === 'string' ? rawEvent.event_type : undefined,
+      context_summary: typeof rawEvent.context_summary === 'string' ? rawEvent.context_summary : undefined,
+      proposal: normalizeProactiveProposal(rawEvent.proposal, rawEvent.source_kind),
+      decision_trace: rawEvent.source_kind === 'camera' ? undefined : normalizeDecision(rawEvent.decision_trace),
+    } : message.screen_event;
+    return { ...message,
+      ...(normalizedEvent !== undefined ? { screen_event: normalizedEvent } : {}),
+      metadata: { ...message.metadata, execution: normalizeExecution(message.metadata?.execution),
+        delivery: normalizeDelivery(message.metadata?.delivery),
+        artifact_refs: message.role === 'assistant' && Array.isArray(message.metadata?.artifact_refs) ?
+          message.metadata.artifact_refs.slice(0, 16).filter(ref => typeof ref === 'string' && /^artifact_[a-f0-9]{64}$/.test(ref)) : undefined,
+        input_names: Array.isArray(message.metadata?.input_names) ? message.metadata.input_names
+          .filter(n => typeof n === 'string' && !!n && n.length <= 240 && !/[\\/:\x00-\x1f]/.test(n)).slice(0, 8) : undefined,
+        ...(message.metadata?.reply_to !== undefined ? { reply_to: message.role === 'assistant' &&
+          (!message.source || message.source === 'assistant') && typeof message.metadata.reply_to === 'string' &&
+          userIds.has(message.metadata.reply_to) ? message.metadata.reply_to : null } : {}),
+        execution_context_digest: typeof message.metadata?.execution_context_digest === 'string' &&
+          /^[a-f0-9]{64}$/.test(message.metadata.execution_context_digest) ? message.metadata.execution_context_digest : undefined,
+        image_revision: normalizeImageRevision(message.metadata?.image_revision) ?? 0,
+        image_thumbnail: normalizeImageThumbnail(message.metadata?.image_thumbnail),
+        image_thumbnail_error: normalizeThumbnailError(message.metadata?.image_thumbnail_error) } };
+  });
   return { ...INITIAL, ...value, messages, ready: value.ready === true,
     theme: value.theme === 'dark' ? 'dark' : 'light',
     canAgentMode: value.canAgentMode === true, agentMode: value.agentMode === true,
@@ -332,6 +419,47 @@ function normalizeChatState(value: Partial<ChatState>): ChatState {
     imageImportBusy: typeof value.imageImportBusy === 'boolean' ? value.imageImportBusy : value.imagePreparing === true,
     canStageImageData: value.canStageImageData === true,
     imageError: typeof value.imageError === 'string' ? value.imageError.slice(0, 240) : '' };
+}
+
+function normalizeDecision(value: unknown): DecisionTrace | undefined {
+  const raw = objectValue(value);
+  if (!raw) return;
+  const result: DecisionTrace = {};
+  for (const key of ['action', 'reason', 'app_category', 'event_kind'] as const) {
+    if (typeof raw[key] === 'string' && /^[a-z_]{1,50}$/.test(raw[key])) result[key] = raw[key];
+  }
+  for (const key of ['score', 'threshold', 'confidence', 'importance', 'interruptibility', 'preference', 'cooldown_penalty'] as const) {
+    const n = raw[key];
+    if (typeof n === 'number' && Number.isFinite(n)) result[key] = n;
+  }
+  if (typeof raw.manual === 'boolean') result.manual = raw.manual;
+  if (Array.isArray(raw.grid_scores) && raw.grid_scores.length === 16
+      && raw.grid_scores.every(n => typeof n === 'number' && n >= 0 && n <= 1)) result.grid_scores = raw.grid_scores;
+  return Object.keys(result).length ? result : undefined;
+}
+
+function normalizeDelivery(value: unknown): Delivery | undefined {
+  const raw = objectValue(value);
+  if (!raw || !['auto', 'text', 'file'].includes(String(raw.expected)) ||
+      !['completed', 'needs_user'].includes(String(raw.run)) ||
+      !['available', 'missing', 'none', 'partial'].includes(String(raw.availability)) ||
+      !['not_checked', 'passed', 'failed'].includes(String(raw.verification))) return;
+  const result: Delivery = {
+    expected: raw.expected as ExpectedDelivery, run: raw.run as Delivery['run'],
+    availability: raw.availability as Delivery['availability'], verification: raw.verification as Delivery['verification'],
+  };
+  if (typeof raw.verified_reference === 'string' && /^artifact_[a-f0-9]{64}$/.test(raw.verified_reference)) {
+    result.verified_reference = raw.verified_reference;
+  }
+  if (result.verification !== 'passed' || !result.verified_reference) return result;
+  if (typeof raw.total_minutes === 'number' && Number.isFinite(raw.total_minutes) && raw.total_minutes >= 0) result.total_minutes = raw.total_minutes;
+  if (typeof raw.category_count === 'number' && Number.isSafeInteger(raw.category_count) && raw.category_count > 0) result.category_count = raw.category_count;
+  if (Array.isArray(raw.totals)) result.totals = raw.totals.slice(0, 8).flatMap(item => {
+    const row = objectValue(item);
+    return row && typeof row.category === 'string' && row.category && typeof row.minutes === 'number' &&
+      Number.isFinite(row.minutes) && row.minutes >= 0 ? [{ category: safeTraceText(row.category).slice(0, 80), minutes: row.minutes }] : [];
+  });
+  return result;
 }
 
 export function normalizeStreamCursor(value: unknown): StreamCursor | undefined {

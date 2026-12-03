@@ -37,6 +37,8 @@ private data class LocalUi(
     val draftAgentMode: Boolean = false,
     val agentInteractionBusy: Boolean = false,
     val artifactDownloading: String? = null,
+    val artifactReceiptKey: String? = null,
+    val artifactReceiptState: ArtifactReceiptState = ArtifactReceiptState.AVAILABLE,
     val taskNotificationsEnabled: Boolean = false,
 )
 
@@ -48,6 +50,7 @@ class AuraViewModel internal constructor(application: Application, private val r
         CompanionSession.get(application))
 
     private var pendingArtifact: DownloadedArtifact? = null
+    private val artifactReceipts = ArtifactReceipts(application.getSharedPreferences("artifact-receipts", 0))
     internal val conversationDraftStore = PrivateDraftStore(File(application.filesDir, "conversation-drafts.json")) { ids ->
         ids.associateWith { id -> DraftScope(repository.database.conversationGeneration(id), repository.database.isConversationDeleted(id)) }
     }
@@ -155,7 +158,18 @@ class AuraViewModel internal constructor(application: Application, private val r
             agentInteractionBusy = ui.agentInteractionBusy,
             canSteerDesktop = data.desktopSteeringAvailable && data.desktopAgentBusy &&
                 data.desktopAgentConversationId == data.selectedConversationId,
-            agentArtifacts = data.agentArtifacts.map { UiAgentArtifact(it.reference, it.name, it.bytes, it.messageId) },
+            agentArtifacts = data.agentArtifacts.map { artifact ->
+                val receiptKey = data.device?.endpointId?.let { endpoint ->
+                    data.selectedConversationId?.let { artifactReceipts.key(endpoint, it, artifact) }
+                }
+                val receipt = when {
+                    receiptKey == null -> ArtifactReceiptState.AVAILABLE
+                    receiptKey == ui.artifactReceiptKey -> ui.artifactReceiptState
+                    artifactReceipts.saved(receiptKey) -> ArtifactReceiptState.SAVED
+                    else -> ArtifactReceiptState.AVAILABLE
+                }
+                UiAgentArtifact(artifact.reference, artifact.name, artifact.bytes, artifact.messageId, artifact.contentCheck, receipt)
+            },
             artifactDownloading = ui.artifactDownloading,
             taskNotificationsEnabled = ui.taskNotificationsEnabled,
             characterCards = data.characterCards.map { UiCharacterCard(it.id, it.label, it.name) },
@@ -317,35 +331,77 @@ class AuraViewModel internal constructor(application: Application, private val r
     }
 
     fun prepareArtifact(reference: String, onReady: (String, String) -> Unit) {
-        val cid = repository.state.value.selectedConversationId ?: return
+        val origin = repository.state.value
+        val cid = origin.selectedConversationId ?: return
+        val endpoint = origin.device?.endpointId ?: return
+        val file = origin.agentArtifacts.firstOrNull { it.reference == reference } ?: return
+        val receiptKey = artifactReceipts.key(endpoint, cid, file)
         if (local.value.artifactDownloading != null || pendingArtifact != null) return
-        local.update { it.copy(artifactDownloading = reference) }
+        local.update { it.copy(artifactDownloading = reference, artifactReceiptKey = receiptKey,
+            artifactReceiptState = ArtifactReceiptState.RECEIVING) }
         viewModelScope.launch {
             try {
                 val downloaded = repository.downloadArtifact(cid, reference)
                 if (downloaded != null) {
+                    if (repository.state.value.device?.endpointId != endpoint || repository.state.value.selectedConversationId != cid) {
+                        downloaded.file.delete()
+                        local.update { it.copy(artifactDownloading = null, artifactReceiptKey = null) }
+                        return@launch
+                    }
                     pendingArtifact = downloaded
+                    local.update { it.copy(artifactReceiptState = ArtifactReceiptState.CHOOSING) }
                     onReady(downloaded.artifact.name, downloaded.artifact.mime)
-                }
-            } finally { local.update { it.copy(artifactDownloading = null) } }
+                } else local.update { it.copy(artifactDownloading = null, artifactReceiptState = ArtifactReceiptState.RECEIVE_FAILED) }
+            } catch (cancelled: CancellationException) { throw cancelled }
+            catch (_: Exception) {
+                pendingArtifact?.file?.delete()
+                pendingArtifact = null
+                local.update { it.copy(artifactDownloading = null, artifactReceiptState = ArtifactReceiptState.RECEIVE_FAILED) }
+            }
         }
     }
 
     /** The system document picker owns the destination and overwrite confirmation. */
-    fun finishArtifactSave(uri: Uri?) {
+    fun finishArtifactSave(uri: Uri?, pickerUnavailable: Boolean = false) {
         val downloaded = pendingArtifact ?: return
+        val receiptKey = local.value.artifactReceiptKey ?: return
         pendingArtifact = null
+        val active = repository.state.value
+        val currentEndpoint = active.device?.endpointId
+        val currentConversation = active.selectedConversationId
+        val sameScope = currentEndpoint != null && currentConversation != null &&
+            artifactReceipts.key(currentEndpoint, currentConversation, downloaded.artifact) == receiptKey
+        if (uri == null || !sameScope) {
+            downloaded.file.delete()
+            local.update { it.copy(artifactDownloading = null,
+                artifactReceiptKey = if (pickerUnavailable && sameScope) receiptKey else null,
+                artifactReceiptState = if (pickerUnavailable) ArtifactReceiptState.SAVE_FAILED else ArtifactReceiptState.AVAILABLE,
+                notice = when {
+                    !sameScope -> "会话或配对电脑已切换，请重新选择文件"
+                    pickerUnavailable -> "无法打开系统文件选择器，请重新选择保存位置"
+                    else -> it.notice
+                }) }
+            return
+        }
+        local.update { it.copy(artifactReceiptState = ArtifactReceiptState.WRITING) }
         viewModelScope.launch {
             try {
-                if (uri != null) withContext(Dispatchers.IO) {
-                    requireNotNull(getApplication<Application>().contentResolver.openOutputStream(uri, "w")).use { output ->
-                        downloaded.file.inputStream().use { it.copyTo(output) }
+                val recorded = withContext(Dispatchers.IO) {
+                    requireNotNull(getApplication<Application>().contentResolver.openOutputStream(uri, "wt")).use { output ->
+                        val copied = downloaded.file.inputStream().use { it.copyTo(output) }
+                        check(copied == downloaded.artifact.bytes)
                     }
-                    local.update { it.copy(notice = "文件已保存") }
+                    artifactReceipts.markSaved(receiptKey)
                 }
+                local.update { it.copy(artifactReceiptState = ArtifactReceiptState.SAVED,
+                    notice = if (recorded) "文件已保存" else "文件已保存，本机保存记录暂未写入") }
             } catch (cancelled: CancellationException) { throw cancelled }
-            catch (_: Exception) { local.update { it.copy(notice = "文件未能保存，请重新选择保存位置") } }
-            finally { downloaded.file.delete() }
+            catch (_: Exception) { local.update { it.copy(artifactReceiptState = ArtifactReceiptState.SAVE_FAILED,
+                notice = "文件未能保存，请重新选择保存位置") } }
+            finally {
+                downloaded.file.delete()
+                local.update { it.copy(artifactDownloading = null) }
+            }
         }
     }
 
@@ -521,6 +577,8 @@ class AuraViewModel internal constructor(application: Application, private val r
     override fun consumePairInfo() { local.update { it.copy(pendingPairInfo = null) } }
 
     override fun onCleared() {
+        pendingArtifact?.file?.delete()
+        pendingArtifact = null
         foregroundSync?.close()
         if (session == null) CoroutineScope(Dispatchers.IO).launch { repository.close() }
         super.onCleared()
