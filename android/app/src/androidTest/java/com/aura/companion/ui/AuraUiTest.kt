@@ -1064,7 +1064,8 @@ class AuraUiTest {
         assertTrue(actions.savedArtifacts.isEmpty())
         compose.onNodeWithText("保存").performClick()
         compose.runOnIdle { assertEquals(listOf(artifact.reference), actions.savedArtifacts) }
-        compose.runOnIdle { state.value = state.value.copy(artifactDownloading = artifact.reference) }
+        compose.runOnIdle { state.value = state.value.copy(artifactDownloading = artifact.reference,
+            agentArtifacts = listOf(artifact.copy(receipt = ArtifactReceiptState.RECEIVING))) }
         compose.onNodeWithText("保存").assertDoesNotExist()
         capture("47-agent-artifact.png", hideKeyboard = true)
     }

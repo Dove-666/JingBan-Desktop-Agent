@@ -4,8 +4,11 @@ from dataclasses import replace
 from datetime import datetime
 import time
 
+from .adaptive_engine import DualModalCue
 from .camera_observer import CameraObserver
 from .controller import PerceptionController
+
+_AWAY_TERMS = ("无人", "不在", "离开", "空位", "空座", "空椅", "没人在", "空无一人", "away", "empty chair", "no one")
 
 
 class CameraController(PerceptionController):
@@ -14,6 +17,9 @@ class CameraController(PerceptionController):
         self._camera_error = ""
         self._handling_device_error = False
         self._camera_start_timer = None
+        self._camera_presence = "unknown"
+        self._camera_activity = "unknown"
+        self._camera_cue_at = None
         selected_observer = observer if observer is not None else CameraObserver()
         super().__init__(
             settings_manager, pet_controller, chat_controller, observer=selected_observer,
@@ -136,6 +142,40 @@ class CameraController(PerceptionController):
 
     def observe_local_now(self):
         return self.observe_now()
+
+    def _record_camera_context_cue(self, event, now: float) -> None:
+        summary = str(getattr(event, "summary", "") or "").casefold()
+        kind = str(getattr(event, "kind", "") or "")
+        if kind == "none" and any(term in summary for term in _AWAY_TERMS):
+            self._camera_presence = "away"
+            self._camera_activity = "unknown"
+        elif kind in {"work", "error"}:
+            self._camera_presence = "present"
+            self._camera_activity = "focused"
+        elif kind in {"media", "interesting"}:
+            self._camera_presence = "present"
+            self._camera_activity = "relaxed"
+        elif kind == "other":
+            self._camera_presence = "present"
+            self._camera_activity = "unknown"
+        else:
+            return
+        self._camera_cue_at = float(now)
+
+    def dual_modal_cue(self) -> DualModalCue:
+        """Expose non-visual presence/activity signal for dual-modal screen fusion."""
+        if (self._closed or self.paused or not self.settings.enabled
+                or not bool(getattr(self.observer, "active", False))):
+            return DualModalCue(camera_active=False)
+        observed_at = self._camera_cue_at if self._camera_cue_at is not None else self._preview_at
+        if observed_at is None:
+            return DualModalCue(camera_active=True, presence="unknown", activity="unknown", observed_at=None)
+        return DualModalCue(
+            camera_active=True,
+            presence=self._camera_presence,
+            activity=self._camera_activity,
+            observed_at=observed_at,
+        )
 
     def shutdown(self):
         if self._camera_start_timer is not None:

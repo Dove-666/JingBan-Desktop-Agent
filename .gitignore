@@ -2,9 +2,11 @@
 node_modules/
 .venv-assets/
 .venv-release/
-# Generated Windows test releases; keep guides and SHA256 manifests reviewable.
+# Generated Windows test releases; keep latest guides and SHA256 manifests reviewable.
 /deliverables/windows/*/*.exe
 /deliverables/windows/*/*.zip
+/deliverables/windows/1.0.2/
+/deliverables/windows/1.1.0/
 .asset-cache/
 asset_work/
 third_party/sam2/
@@ -43,8 +45,9 @@ model_cache/
 *.onnx_data
 *.safetensors
 
-# Machine-specific Photoshop preferences; keep art sources tracked.
-/美术资产/鲸鱼娘_七种表情_Photoshop/工程/Photoshop偏好备份/
+# Raw Photoshop working projects and art intermediates stay outside the Git main repo;
+# runtime character assets live under assets/.
+/美术资产/
 
 # Frozen database used by the remote synchronization migration regression.
 !/tests/fixtures/remote_sync_v10_delegation.sqlite3
@@ -59,7 +62,12 @@ model_cache/
 credentials.json
 devices.json
 /android/deliverables/**/*.apk
-
-# Personal reference photos stay local; the finished character artwork is tracked.
-/美术资产/鲸鱼娘_叉腰小得意_20261103/参考与提示词/用户动作示意.jpg
-/美术资产/鲸鱼娘_捧脸心动_20261103/参考与提示词/用户动作示意.jpg
+/android/deliverables/**/*.aab
+# Local presentation footage and editable illustration files.
+*.mp4
+*.mov
+*.webm
+*.mkv
+*.avi
+*.psd
+*.psb

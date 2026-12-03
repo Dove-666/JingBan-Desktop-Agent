@@ -1227,10 +1227,20 @@ class ChatPanel(QWidget):
         if not message:
             return
         event = message["screen_event"]
+        proposal = (event.get("metadata") or {}).get("proposal") if isinstance(event.get("metadata"), dict) else None
+        proposal_line = ""
+        if isinstance(proposal, dict) and proposal.get("title"):
+            labels = {
+                "pending": "待确认", "accepted_agent": "已交给电脑 Agent",
+                "accepted_explain": "已转入原因解释", "dismissed": "已暂不需要",
+            }
+            state_text = labels.get(proposal.get("status", "pending"), "待确认")
+            proposal_line = f"\n主动提案：{proposal['title']}（{state_text}）"
         self.event_details.setText(
             ("关联摄像头情境\n" if message.get("source") == "proactive_camera" else "关联屏幕情境\n")
             + f"应用：{event.get('app_name') or '未知'}\n"
-            f"时间：{event.get('observed_at') or '未知'} · 类型：{event.get('event_type') or '未知'}\n"
+            f"时间：{event.get('observed_at') or '未知'} · 类型：{event.get('event_type') or '未知'}"
+            + proposal_line + "\n"
             + str(event.get("context_summary") or "暂无情境摘要")
         )
         self.event_details.show()

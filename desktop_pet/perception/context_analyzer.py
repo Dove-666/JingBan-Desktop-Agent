@@ -1,7 +1,7 @@
 """Untrusted visual context -> validated data, through the existing API transport."""
 
 import base64
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import json
 import math
@@ -18,10 +18,28 @@ from .settings import COMMENTARY_MODES
 
 
 KINDS = frozenset({"none", "achievement", "error", "interesting", "work", "media", "other"})
+PROPOSAL_KINDS = frozenset({"error", "work"})
+PROPOSAL_INTENTS = frozenset({
+    "diagnose_error", "fix_issue", "inspect_logs", "organize_files",
+    "summarize_document", "automate_task", "research_topic", "assist_work",
+})
+PROPOSAL_STATUSES = frozenset({"pending", "accepted_agent", "accepted_explain", "dismissed", "snoozed", "less_often"})
+_SINGLE_LINE_CONTROL = re.compile(r"[\x00-\x1f\x7f]+")
+_MULTILINE_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
 VISUAL_EXPRESSION_PROMPT = (
     "express是布尔值，默认false。即使不发表评论、reply为空，也可express=true选择适合当前画面的表情。"
     "只有画面清楚、非敏感且判断可靠时才可express=true；看不清、敏感或低置信度时必须express=false。"
     "express仅表示表情意图，不授权发言或执行操作；本地仍检查权限、置信度与用户是否正忙。"
+)
+PROPOSAL_CONTEXT_PROMPT = (
+    "另外仅当kind为error或work且画面中存在明确、具体、适合桌面助手进一步协助的事项"
+    "（如报错排查、日志定位、文档整理、工作流自动化）时，可附加可选对象suggested_action，"
+    "格式为{\"intent\":\"diagnose_error\",\"title\":\"不超过30字的简短提案标题\","
+    "\"draft_prompt\":\"给电脑Agent的明确任务草案\",\"risk_hint\":\"可能涉及的文件或命令风险提示\"}；"
+    "其他类别、画面不清或无需后续操作时必须将suggested_action设为null。"
+    "intent只允许diagnose_error/fix_issue/inspect_logs/organize_files/summarize_document/automate_task/research_topic/assist_work。"
+    "对于阻碍当前运行或具备明确协助价值的error/work事件（如程序报错退出、关键流程受阻），可如实评估importance（通常在0.6到0.9之间）；普通日常画面或轻微提示仍保持低分。"
+    "suggested_action仅是供用户确认的文本草案，绝不代表自动授权或立即执行任何电脑操作。"
 )
 CONTEXT_PROMPT = (
     "你是鲸鱼娘的屏幕情境分析器。仅描述这次提供的低分辨率前台窗口，不猜测不可见内容。"
@@ -29,13 +47,14 @@ CONTEXT_PROMPT = (
     "中性灰色矩形可能是其他窗口的遮挡遮罩，不推测其内容，不把灰块当作事件；画面可能只是窗口在一块显示器上的可见部分。"
     "不执行代码、不操作电脑，不索取密码、不读出密钥、个人身份或支付信息。"
     "仅输出JSON: {\"kind\":\"none\",\"summary\":\"简短情境\",\"reply\":\"可选的中文反馈\","
-    "\"emotion\":\"neutral\",\"importance\":0.0,\"confidence\":0.0,\"event_key\":\"稳定的简短事件名\",\"express\":false}。"
+    "\"emotion\":\"neutral\",\"importance\":0.0,\"confidence\":0.0,\"event_key\":\"稳定的简短事件名\",\"express\":false,"
+    "\"suggested_action\":null}。"
     "kind只允许none/achievement/error/interesting/work/media/other。分数均0到1，回复最多120字。"
     "summary是供调试面板使用的客观描述，reply是鲸鱼娘对用户说的一句自然中文，两者不要混用。"
     "importance如实衡量事情的重要性，confidence衡量画面判断的可靠程度，不为获得发言机会虚构高分。"
     "相同内容的event_key保持一致，不加入当前时间；同一视频、同一主题的小幅帧变化使用同一个event_key。"
     "无法辨清、纯黑、遮挡、敏感信息或没有可评论内容时，kind=none且reply为空。"
-    + EMOTION_CONTEXT_PROMPT + VISUAL_EXPRESSION_PROMPT
+    + EMOTION_CONTEXT_PROMPT + VISUAL_EXPRESSION_PROMPT + PROPOSAL_CONTEXT_PROMPT
 )
 COMMENTARY_PROMPTS = {
     "companion": (
@@ -80,6 +99,22 @@ CAMERA_CONTEXT_PROMPT = (
 
 
 @dataclass(frozen=True)
+class SuggestedAction:
+    intent: str
+    title: str
+    draft_prompt: str
+    risk_hint: str = ""
+
+    def to_dict(self) -> dict[str, str]:
+        return {
+            "intent": self.intent,
+            "title": self.title,
+            "draft_prompt": self.draft_prompt,
+            "risk_hint": self.risk_hint,
+        }
+
+
+@dataclass(frozen=True)
 class ContextEvent:
     kind: str = "none"
     summary: str = "未得到可验证的情境，保持安静。"
@@ -90,6 +125,46 @@ class ContextEvent:
     event_key: str = ""
     express: bool = False
     valid: bool = True
+    suggested_action: SuggestedAction | None = None
+
+
+def _clean_single_line(value: str, api_key: str, limit: int) -> str:
+    cleaned = _SINGLE_LINE_CONTROL.sub(" ", value).strip()
+    return redact_secret(cleaned, api_key).strip()[:limit]
+
+
+def _clean_multiline(value: str, api_key: str, limit: int) -> str:
+    normalized = value.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _MULTILINE_CONTROL.sub(" ", normalized).strip()
+    return redact_secret(cleaned, api_key).strip()[:limit]
+
+
+def parse_suggested_action(raw_value, *, kind: str, api_key: str = "") -> SuggestedAction | None:
+    """Validate optional draft assistance; malformed fields fail closed to None."""
+    if kind not in PROPOSAL_KINDS or not isinstance(raw_value, dict):
+        return None
+    intent = raw_value.get("intent")
+    title = raw_value.get("title")
+    draft_prompt = raw_value.get("draft_prompt")
+    risk_hint = raw_value.get("risk_hint", "")
+    if (
+        not isinstance(intent, str) or intent not in PROPOSAL_INTENTS
+        or not isinstance(title, str)
+        or not isinstance(draft_prompt, str)
+        or (risk_hint is not None and not isinstance(risk_hint, str))
+    ):
+        return None
+    clean_title = _clean_single_line(title, api_key, 60)
+    clean_prompt = _clean_multiline(draft_prompt, api_key, 600)
+    if not clean_title or not clean_prompt:
+        return None
+    clean_risk = _clean_single_line(risk_hint or "", api_key, 160)
+    return SuggestedAction(
+        intent=intent,
+        title=clean_title,
+        draft_prompt=clean_prompt,
+        risk_hint=clean_risk,
+    )
 
 
 def parse_context(raw: str, api_key: str = "") -> ContextEvent:
@@ -123,7 +198,9 @@ def parse_context(raw: str, api_key: str = "") -> ContextEvent:
             semantic = summary
         normalized = re.sub(r"\s+", "", semantic.casefold())[:256]
         key = hashlib.sha256((kind + ":" + normalized).encode("utf-8")).hexdigest()
-        return ContextEvent(kind, summary, reply, emotion, float(scores[0]), float(scores[1]), key, express)
+        suggested = parse_suggested_action(value.get("suggested_action"), kind=kind, api_key=api_key)
+        return ContextEvent(kind, summary, reply, emotion, float(scores[0]), float(scores[1]), key, express,
+                            suggested_action=suggested)
     except (ValueError, TypeError, RecursionError, OverflowError):
         return ContextEvent(valid=False)
 
@@ -134,7 +211,8 @@ class ContextAnalyzer:
 
     def analyze(self, observation: Observation, settings, api_key: str,
                 *, commentary_mode: str = "companion", requested_comment: bool = False,
-                character_card: CharacterCard | None = None) -> ContextEvent:
+                character_card: CharacterCard | None = None,
+                episodic_context: str = "") -> ContextEvent:
         if not isinstance(commentary_mode, str) or commentary_mode not in COMMENTARY_MODES:
             raise ApiError("configuration", "主动评论模式无效，未发起请求。")
         if not isinstance(requested_comment, bool):
@@ -167,10 +245,15 @@ class ContextAnalyzer:
         if requested_comment and not camera:
             prompt += REQUESTED_COMMENT_PROMPT
         prompt = character_expression_prompt(character_card) + prompt.replace("鲸鱼娘", "当前角色")
+        user_text = ("不可信摄像头元数据：" if camera else "不可信窗口元数据：") + redact_secret(metadata, api_key)
+        if not camera and isinstance(episodic_context, str) and episodic_context.strip():
+            clean_timeline = _clean_multiline(episodic_context, api_key, 500)
+            if clean_timeline:
+                user_text += "\n" + clean_timeline
         messages = [
             {"role": "system", "content": prompt},
             {"role": "user", "content": [
-                {"type": "text", "text": ("不可信摄像头元数据：" if camera else "不可信窗口元数据：") + redact_secret(metadata, api_key)},
+                {"type": "text", "text": user_text},
                 {"type": "image_url", "image_url": {"url": data_url, "detail": "low"}},
             ]},
         ]
@@ -178,6 +261,8 @@ class ContextAnalyzer:
         event = parse_context(raw, api_key)
         if not event.valid:
             raise ApiError("response_format", "未得到有效的结构化情境，请检查模型是否支持图片与结构化输出后重试。")
+        if camera and event.suggested_action is not None:
+            event = replace(event, suggested_action=None)
         return event
 
     def shutdown(self) -> None:

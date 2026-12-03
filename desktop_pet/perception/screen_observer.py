@@ -140,6 +140,33 @@ class ScreenObserver:
         self._metadata = metadata_provider or windows_foreground
         self._capture = capture or capture_foreground
         self._own_pid = os.getpid() if own_pid is None else own_pid
+        self._selected_window: tuple[int, int, str] | None = None
+
+    @property
+    def selected_application(self) -> str:
+        return self._selected_window[2] if self._selected_window else ""
+
+    @property
+    def selected_window(self):
+        return self._selected_window
+
+    def select_window(self, info: ForegroundInfo | None) -> None:
+        if info is None:
+            self._selected_window = None
+        elif info.available and info.hwnd and info.pid and info.process_name:
+            self._selected_window = (info.hwnd, info.pid, info.process_name.casefold())
+        else:
+            raise ValueError("没有可绑定的窗口。")
+
+    def _safety(self, info, settings, *, explicit=False) -> str:
+        reason = privacy_reason(info, settings, self._own_pid, enforce_idle_pause=not explicit)
+        if reason:
+            return reason
+        if settings.selected_window_only and self._selected_window is None:
+            return "仅观察选定窗口。请先在设置中倒计时选择窗口。"
+        if self._selected_window and (info.hwnd, info.pid, info.process_name.casefold()) != self._selected_window:
+            return "当前前台不属于本次选定窗口，已跳过观察。"
+        return ""
 
     def _info(self) -> ForegroundInfo:
         try:
@@ -151,10 +178,10 @@ class ScreenObserver:
             return ForegroundInfo()
 
     def current_safety(self, settings: PerceptionSettings) -> str:
-        return privacy_reason(self._info(), settings, self._own_pid)
+        return self._safety(self._info(), settings)
 
     def _blocked_code(self, info, settings, *, explicit=False):
-        if not privacy_reason(info, settings, self._own_pid, enforce_idle_pause=not explicit):
+        if not self._safety(info, settings, explicit=explicit):
             return ""
         return "own_window" if info.available and _is_aura_window(info, self._own_pid) else "privacy"
 
@@ -174,9 +201,20 @@ class ScreenObserver:
         info = self._info()
         return ((info.hwnd, info.pid, info.title) ==
                 (observation.info.hwnd, observation.info.pid, observation.info.title)
-                and not privacy_reason(info, settings, self._own_pid, enforce_idle_pause=not explicit))
+                and not self._safety(info, settings, explicit=explicit))
 
     def observe(self, settings: PerceptionSettings) -> Observation:
+        return self._observe(settings)
+
+    def choose_for_local_preview(self, settings: PerceptionSettings) -> Observation:
+        """Only the explicitly requested local countdown can bind a new window."""
+        if not settings.enabled:
+            return Observation(ForegroundInfo(), blocked_reason="屏幕感知已关闭。", blocked_code="disabled")
+        info = self._info()
+        reason = privacy_reason(info, settings, self._own_pid)
+        if reason:
+            return Observation(info, blocked_reason=reason)
+        self.select_window(info)
         return self._observe(settings)
 
     def observe_explicit(self, settings: PerceptionSettings) -> Observation:
@@ -191,14 +229,14 @@ class ScreenObserver:
         if not settings.enabled:
             return Observation(ForegroundInfo(), blocked_reason="屏幕感知已关闭。", blocked_code="disabled")
         info = self._info()
-        blocked = privacy_reason(info, settings, self._own_pid, enforce_idle_pause=not explicit)
+        blocked = self._safety(info, settings, explicit=explicit)
         if blocked:
             return Observation(info, blocked_reason=blocked, blocked_code=self._blocked_code(info, settings, explicit=explicit))
         try:
             image = self._capture(info)
             after = self._info()
             if ((after.hwnd, after.pid, after.title) != (info.hwnd, info.pid, info.title)
-                    or privacy_reason(after, settings, self._own_pid, enforce_idle_pause=not explicit)):
+                    or self._safety(after, settings, explicit=explicit)):
                 code = "own_window" if self._blocked_code(after, settings, explicit=explicit) == "own_window" else "context_changed"
                 return Observation(info, blocked_reason="截图期间前台情境发生变化，已丢弃画面。", blocked_code=code)
             if not isinstance(image, QImage) or image.isNull():

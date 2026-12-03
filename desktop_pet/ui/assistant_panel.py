@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import secrets
 from collections import OrderedDict
@@ -25,6 +26,9 @@ from ..async_tasks import TaskRunner
 from ..chat_images import IMAGE_ERRORS, IMAGE_ID
 from ..execution_trace import ExecutionViewUpdate
 from ..agent_presentation import public_agent_metadata
+from ..agents.assist_delivery import selected_inputs
+from ..perception.context_analyzer import PROPOSAL_INTENTS, PROPOSAL_STATUSES
+from ..perception.decision_trace import public_decision_trace
 from .agent_interaction import public_interaction, valid_answer
 from .agent_artifacts import public_artifacts
 
@@ -35,6 +39,33 @@ THUMBNAIL_CACHE_ENTRIES = 64
 THUMBNAIL_CACHE_BYTES = 8 * 1024 * 1024
 THUMBNAIL_QUEUE_LIMIT = 64
 THUMBNAIL_WORKERS = 2
+
+
+def _web_delivery(value, redact):
+    if not isinstance(value, dict):
+        return None
+    fields = {"expected": ("file", "text", "auto"), "run": ("completed", "needs_user"),
+              "availability": ("available", "missing", "none", "partial"),
+              "verification": ("not_checked", "passed", "failed")}
+    if any(value.get(key) not in choices for key, choices in fields.items()):
+        return None
+    result = {key: value[key] for key in fields}
+    reference = value.get("verified_reference")
+    if isinstance(reference, str) and re.fullmatch(r"artifact_[a-f0-9]{64}", reference):
+        result["verified_reference"] = reference
+    total = value.get("total_minutes")
+    rows = value.get("totals")
+    def minutes(number):
+        return type(number) in (float, int) and 0 <= number <= 1e12 and math.isfinite(number)
+    if (result["verification"] == "passed" and result.get("verified_reference") and minutes(total)
+            and isinstance(rows, list) and 0 < len(rows) <= 1000
+            and all(isinstance(row, dict) and isinstance(row.get("category"), str) and row["category"].strip()
+                    and minutes(row.get("minutes")) for row in rows)):
+        result["total_minutes"] = total
+        result["totals"] = [{"category": str(redact(row["category"]))[:80], "minutes": row["minutes"]}
+                            for row in rows[:8]]
+        result["category_count"] = len(rows)
+    return result
 
 
 def _read_image_thumbnail(controller, reference):
@@ -91,6 +122,12 @@ class ChatBridge(QObject):
             result = self.panel._open_artifact_result(data)
             self.panel._queue_web_state()
             return json.dumps(result)
+        if action == "chooseProposalInputs":
+            return json.dumps(self.panel._choose_proposal_inputs(data), ensure_ascii=False)
+        if action == "respondProactiveProposal":
+            result = self.panel._respond_proactive_proposal_result(data)
+            self.panel._queue_web_state()
+            return json.dumps(result, ensure_ascii=False)
         result = self.panel.dispatch_web_action(action, data, from_web=True)
         if action == "stageImageData" and result:
             # Publish the busy handoff before acknowledging accepted bytes.
@@ -113,6 +150,7 @@ class AssistantChatPanel(ChatPanel):
 
     def __init__(self, *args, **kwargs):
         self._web_document_token = secrets.token_hex(16)
+        self._proposal_scope = None
         self._settings_page_opener = kwargs.pop("settings_page_opener", None)
         super().__init__(*args, **kwargs)
         if callable(self._settings_page_opener):
@@ -257,6 +295,8 @@ class AssistantChatPanel(ChatPanel):
             self._update_buttons()
 
     def _conversation_changed(self):
+        if self._proposal_scope and self._proposal_scope[0] != self.controller.current_conversation_id:
+            self._proposal_scope = None
         if (not getattr(self, "_native_mode", False)
                 and getattr(self.controller, "current_conversation_id", "") != self._displayed_conversation_id):
             # Web drafts live in the shared dictionary, not the hidden editor.
@@ -493,6 +533,7 @@ class AssistantChatPanel(ChatPanel):
 
     def _reload_web(self):
         self._native_draft_changed()
+        self._proposal_scope = None
         self._web_document_token = secrets.token_hex(16)
         self._web_draft_chains.clear()
         # A new document needs a fresh initial snapshot even when controller
@@ -732,6 +773,7 @@ class AssistantChatPanel(ChatPanel):
         self._refresh_web_image_references(source_messages)
         factory = getattr(chat, "_view_redactor", None)
         redactor = factory() if callable(factory) else getattr(chat, "_redact_known_secrets", None)
+        redact = redactor if callable(redactor) else lambda value: value
         messages = []
         for index, message in enumerate(source_messages):
             if message.get("role") not in ("user", "assistant"):
@@ -741,6 +783,14 @@ class AssistantChatPanel(ChatPanel):
             metadata = message.get("metadata", {})
             metadata = metadata if isinstance(metadata, dict) else {}
             row["metadata"] = {"request_status": str(metadata.get("request_status", ""))}
+            if row["role"] == "assistant" and row["source"] in {"", "assistant"}:
+                refs = metadata.get("artifact_refs")
+                if isinstance(refs, (list, tuple)):
+                    row["metadata"]["artifact_refs"] = list(dict.fromkeys(ref for ref in refs[:16]
+                        if isinstance(ref, str) and re.fullmatch(r"artifact_[a-f0-9]{64}", ref)))
+                delivery = _web_delivery(metadata.get("delivery"), redact)
+                if delivery:
+                    row["metadata"]["delivery"] = delivery
             if "reply_to" in metadata:
                 reply_to = metadata["reply_to"]
                 row["metadata"]["reply_to"] = (reply_to if row["role"] == "assistant"
@@ -759,6 +809,14 @@ class AssistantChatPanel(ChatPanel):
                     if execution["state"] == "running":
                         row["metadata"]["execution_context_digest"] = self._execution_context_digest(execution)
             if row["role"] == "user":
+                names = metadata.get("input_names")
+                if isinstance(names, (list, tuple)):
+                    row["metadata"]["input_names"] = [str(redact(name))[:240] for name in names[:8]
+                        if isinstance(name, str) and name.strip() and not re.search(r"[\\/:\x00-\x1f]", name)]
+                if metadata.get("expected_delivery") in ("auto", "file", "text"):
+                    row["metadata"]["expected_delivery"] = metadata["expected_delivery"]
+                if metadata.get("verification") in ("none", "category_minutes"):
+                    row["metadata"]["verification"] = metadata["verification"]
                 reference = self._image_messages.get(row["id"])
                 if reference is not None:
                     row["metadata"]["image_id"] = reference[2]
@@ -792,8 +850,37 @@ class AssistantChatPanel(ChatPanel):
             row["retryStatus"] = retry_state.get("status", "")
             event = message.get("screen_event")
             if isinstance(event, dict):
-                row["screen_event"] = {key: str(event.get(key) or "") for key in
-                                       ("app_name", "event_type", "observed_at", "context_summary", "source_kind")}
+                screen_event = {key: str(event.get(key) or "") for key in
+                                ("app_name", "event_type", "observed_at", "context_summary", "source_kind")}
+                event_meta = event.get("metadata")
+                if isinstance(event_meta, dict) and screen_event["source_kind"] != "camera":
+                    trace = public_decision_trace(event_meta.get("decision_trace"))
+                    if trace:
+                        screen_event["decision_trace"] = trace
+                raw_proposal = event_meta.get("proposal") if isinstance(event_meta, dict) else None
+                if isinstance(raw_proposal, dict) and screen_event["source_kind"] != "camera":
+                    intent = raw_proposal.get("intent")
+                    title = raw_proposal.get("title")
+                    draft_prompt = raw_proposal.get("draft_prompt")
+                    status = raw_proposal.get("status", "pending")
+                    if (isinstance(intent, str) and intent in PROPOSAL_INTENTS
+                            and isinstance(status, str) and status in PROPOSAL_STATUSES
+                            and isinstance(title, str) and title.strip()
+                            and isinstance(draft_prompt, str) and draft_prompt.strip()):
+                        projected = {
+                            "intent": intent,
+                            "title": str(redact(title))[:60],
+                            "draft_prompt": str(redact(draft_prompt))[:600],
+                            "risk_hint": str(redact(str(raw_proposal.get("risk_hint") or "")))[:160],
+                            "status": status,
+                        }
+                        if isinstance(raw_proposal.get("resolved_at"), str) and raw_proposal["resolved_at"]:
+                            projected["resolved_at"] = raw_proposal["resolved_at"][:64]
+                        linked = raw_proposal.get("linked_user_message_id")
+                        if isinstance(linked, str) and linked in user_ids and status in ("accepted_agent", "accepted_explain"):
+                            projected["linked_user_message_id"] = linked
+                        screen_event["proposal"] = projected
+                row["screen_event"] = screen_event
             messages.append(row)
         maintenance = self._image_storage_maintenance()
         busy = bool(chat.busy or maintenance)
@@ -896,6 +983,77 @@ class AssistantChatPanel(ChatPanel):
         self.status_label.setText("文件未能保存，请重新选择保存位置。")
         return failed
 
+    def _respond_proactive_proposal_result(self, data):
+        chat = self.controller
+        cid = str(getattr(chat, "current_conversation_id", ""))
+        loading = bool(getattr(chat, "history_loading", False))
+        handler = getattr(chat, "respond_to_proactive_proposal", None)
+        if (loading or not callable(handler) or not isinstance(data, dict)
+                or not {"conversationId", "messageId", "choice"} <= set(data)
+                or data.get("conversationId") != cid
+                or not isinstance(data.get("messageId"), str) or not data["messageId"]
+                or data.get("choice") not in ("agent", "explain", "dismiss", "snooze_app", "less_often")):
+            return {"ok": False, "error": "主动提案请求无效，请刷新会话后重试。"}
+        base = {"conversationId", "messageId", "choice"}
+        extra = set(data) - base
+        selection = self._proposal_scope
+        args = {}
+        if extra:
+            if data["choice"] != "agent" or extra - {"scopeToken", "expectedDelivery", "verification"}:
+                return {"ok": False, "error": "任务范围无效。"}
+            paths = ()
+            if "scopeToken" in data:
+                if not selection or (cid, data["messageId"], data["scopeToken"]) != selection[:3]:
+                    return {"ok": False, "errorCode": "scope_expired", "error": "文件选择已过期，请重新选择。"}
+                paths = selection[3]
+            expected, check = data.get("expectedDelivery", "auto"), data.get("verification", "none")
+            if expected not in ("file", "text", "auto") or check not in ("none", "category_minutes") or (
+                    check == "category_minutes" and (not paths or expected != "file")):
+                return {"ok": False, "error": "分类时长核对需要输入文件，并以文件形式交付。"}
+            args = {"selected_files": paths, "expected_delivery": expected, "verification": check}
+        result = handler(cid, data["messageId"], data["choice"], **args)
+        if not isinstance(result, dict):
+            return {"ok": False, "error": "提案操作未能完成。"}
+        response = {"ok": bool(result.get("ok"))}
+        if response["ok"] and selection and selection[:2] == (cid, data["messageId"]):
+            self._proposal_scope = None
+        for key in ("status", "error", "errorCode"):
+            if isinstance(result.get(key), str) and result[key]:
+                response[key] = result[key]
+        return response
+
+    def _choose_proposal_inputs(self, data):
+        chat = self.controller
+        cid, mid = data.get("conversationId"), data.get("messageId")
+
+        def pending():
+            if (not isinstance(mid, str) or not mid or cid != chat.current_conversation_id
+                    or getattr(chat, "history_loading", False)):
+                return False
+            for row in chat.messages:
+                if row.get("id") != mid or row.get("conversation_id", cid) != cid or row.get("source") != "proactive_screen":
+                    continue
+                event = row.get("screen_event") or {}
+                proposal = (event.get("metadata") or {}).get("proposal") or {}
+                return event.get("source_kind") != "camera" and proposal.get("status", "pending") == "pending" and bool(proposal)
+            return False
+
+        if set(data) != {"conversationId", "messageId"} or not pending():
+            return {"ok": False, "error": "当前提案已失效。"}
+        document = self._web_document_token
+        files, _ = QFileDialog.getOpenFileNames(self, "选择此次任务使用的文件（最多 8 个）")
+        if not files:
+            return {"ok": False, "status": "cancelled"}
+        if document != self._web_document_token or not pending():
+            return {"ok": False, "error": "会话或提案已改变，请重新选择。"}
+        try:
+            paths = selected_inputs(files)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        token = secrets.token_hex(16)
+        self._proposal_scope = (cid, mid, token, tuple(str(path) for path in paths))
+        return {"ok": True, "scopeToken": token, "fileNames": [path.name for path in paths]}
+
     def dispatch_web_action(self, action, data, *, from_web=False):
         chat = self.controller
         cid = str(getattr(chat, "current_conversation_id", ""))
@@ -923,6 +1081,16 @@ class AssistantChatPanel(ChatPanel):
                     if key not in {"draftEpoch", "draftSequence", "draftBaseVersion", "draftDocument"}}
         if action == "openArtifact":
             return self._open_artifact_result(data)["status"] == "saved"
+        if action == "respondProactiveProposal":
+            return bool(self._respond_proactive_proposal_result(data).get("ok"))
+        if action == "openAgentSettings":
+            if callable(self._settings_page_opener):
+                self._settings_page_opener("agent")
+                return True
+            if callable(self._settings_opener):
+                self._settings_opener()
+                return True
+            return False
         if action == "answerAgentInteraction":
             answer = getattr(chat, "answer_agent_interaction", None)
             interaction = public_interaction(getattr(chat, "pending_agent_interaction", None), cid)

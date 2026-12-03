@@ -8,7 +8,10 @@ from unittest.mock import Mock, patch
 from PySide6.QtGui import QColor, QImage
 
 from desktop_pet.api_client import ApiError
-from desktop_pet.perception.context_analyzer import ContextAnalyzer, ContextEvent, parse_context
+from desktop_pet.perception.context_analyzer import (
+    CAMERA_CONTEXT_PROMPT, CONTEXT_PROMPT, PROPOSAL_CONTEXT_PROMPT, PROPOSAL_INTENTS,
+    ContextAnalyzer, ContextEvent, SuggestedAction, parse_context, parse_suggested_action,
+)
 from desktop_pet.perception.screen_observer import ForegroundInfo, Observation
 from desktop_pet.settings_manager import ApiSettings
 from tests.mock_api import MockApiServer
@@ -105,6 +108,68 @@ class ContextParsingTests(unittest.TestCase):
             self.assertEqual(parse_context(malicious), ContextEvent(valid=False))
             system.assert_not_called()
             run.assert_not_called()
+
+    def test_valid_suggested_action_is_normalized_bounded_and_redacted(self):
+        for kind in ("error", "work"):
+            with self.subTest(kind=kind):
+                payload = {
+                    "intent": "diagnose_error" if kind == "error" else "organize_files",
+                    "title": f"  \x07排查问题 {KEY} " + ("x" * 100),
+                    "draft_prompt": f"第一行\r\n第二行\x00 {KEY} " + ("y" * 700),
+                    "risk_hint": f"\n读取项目文件 {KEY} " + ("z" * 200),
+                }
+                event = parse_context(response(kind=kind, suggested_action=payload), KEY)
+                self.assertTrue(event.valid)
+                self.assertIsInstance(event.suggested_action, SuggestedAction)
+                action = event.suggested_action
+                self.assertEqual(action.intent, payload["intent"])
+                self.assertLessEqual(len(action.title), 60)
+                self.assertLessEqual(len(action.draft_prompt), 600)
+                self.assertLessEqual(len(action.risk_hint), 160)
+                self.assertNotIn(KEY, repr(action))
+                self.assertIn("已隐藏密钥", action.title)
+                self.assertIn("已隐藏密钥", action.draft_prompt)
+                self.assertIn("已隐藏密钥", action.risk_hint)
+                self.assertNotIn("\n", action.title)
+                self.assertNotIn("\n", action.risk_hint)
+                self.assertIn("\n", action.draft_prompt)
+
+    def test_malformed_or_disallowed_suggested_action_fails_closed(self):
+        valid_payload = {
+            "intent": "diagnose_error",
+            "title": "排查报错",
+            "draft_prompt": "检查报错并给出方案。",
+            "risk_hint": "仅读取项目配置",
+        }
+        for kind in ("media", "interesting", "achievement", "other", "none"):
+            with self.subTest(disallowed_kind=kind):
+                event = parse_context(response(kind=kind, suggested_action=valid_payload))
+                self.assertTrue(event.valid)
+                self.assertIsNone(event.suggested_action)
+
+        invalid_payloads = (
+            "run shell",
+            [],
+            42,
+            {**valid_payload, "intent": "run_arbitrary_shell"},
+            {**valid_payload, "intent": 123},
+            {**valid_payload, "title": "   \x00  "},
+            {**valid_payload, "title": []},
+            {**valid_payload, "draft_prompt": ""},
+            {**valid_payload, "draft_prompt": None},
+            {**valid_payload, "risk_hint": []},
+        )
+        for bad in invalid_payloads:
+            with self.subTest(bad=bad):
+                event = parse_context(response(kind="error", suggested_action=bad))
+                self.assertTrue(event.valid)
+                self.assertIsNone(event.suggested_action)
+        self.assertIsNone(parse_suggested_action(valid_payload, kind="media"))
+        self.assertEqual(set(PROPOSAL_INTENTS), {
+            "diagnose_error", "fix_issue", "inspect_logs", "organize_files",
+            "summarize_document", "automate_task", "research_topic", "assist_work",
+        })
+
 
 
 class ContextAnalyzerTests(unittest.TestCase):
@@ -269,6 +334,28 @@ class ContextAnalyzerTests(unittest.TestCase):
                 self.assertEqual(event.confidence, .2)
             finally:
                 analyzer.shutdown()
+
+    def test_camera_observation_strips_suggested_action_and_omits_proposal_prompt(self):
+        self.assertIn("suggested_action", CONTEXT_PROMPT)
+        self.assertIn("仅是供用户确认的文本草案", CONTEXT_PROMPT)
+        self.assertNotIn(PROPOSAL_CONTEXT_PROMPT, CAMERA_CONTEXT_PROMPT)
+        self.assertNotIn("suggested_action", CAMERA_CONTEXT_PROMPT)
+        client = Mock()
+        client.request_text.return_value = response(
+            kind="work",
+            suggested_action={
+                "intent": "assist_work",
+                "title": "整理桌面任务",
+                "draft_prompt": "整理任务清单",
+                "risk_hint": "无风险",
+            },
+        )
+        base = observation()
+        camera_obs = Observation(base.info, base.image, source="camera")
+        event = ContextAnalyzer(client).analyze(camera_obs, ApiSettings(model="test-model"), KEY)
+        self.assertTrue(event.valid)
+        self.assertEqual(event.kind, "work")
+        self.assertIsNone(event.suggested_action)
 
     def test_shutdown_delegates_to_shared_transport(self):
         client = Mock()

@@ -264,9 +264,15 @@ export class HarnessRunner {
       if (reason === 'aborted' || reason === 'interrupted') throw failure('CANCELLED');
       const reply = typeof result.finalResponse === 'string' ? result.finalResponse : '';
       const completed = reason === 'completed';
-      const output = { type: 'final', id: frame.id, reply: reply || (completed ? '已完成。' : '任务尚未完成。'),
-        emotion: 'neutral', status: completed ? 'completed' : 'needs_user', backend: 'deepseek-harness',
-        artifacts: await snapshotPresentedFiles(projection.artifacts.values()) };
+      const artifacts = await snapshotPresentedFiles(projection.artifacts.values());
+      const missingFile = frame.context?.expected_delivery === 'file' && !artifacts.length;
+      const hasResult = !missingFile && Boolean(reply.trim() || artifacts.length);
+      const output = { type: 'final', id: frame.id,
+        run_status: completed ? 'completed' : 'needs_user',
+        reply: missingFile ? '本轮尚无可领取的结果文件。' :
+          reply.trim() || (artifacts.length ? '结果文件已登记。' : '本轮未返回文字或文件，请查看任务记录。'),
+        emotion: 'neutral', status: completed && hasResult ? 'completed' : 'needs_user',
+        backend: 'deepseek-harness', artifacts };
       this.emit(output);
       return { ...output, tools: [...projection.tools], dsh_session_id: this.session.id };
     } finally {

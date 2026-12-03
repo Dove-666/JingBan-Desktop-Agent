@@ -98,10 +98,10 @@ internal fun ExecutionProcess(process: UiExecution, modifier: Modifier = Modifie
     val duration = executionDuration(if (running) elapsed else process.durationMs)
     val operations = remember(process.events) { process.operationEvents() }
     val summary = buildString {
+        if (!running) append("任务$title · ")
         append(if (running) "已用时 " else "用时 ")
         append(duration)
         if (operations.isNotEmpty()) append(" · ${operations.size}项操作")
-        if (!running && process.state != "completed") append(" · $title")
     }
     val current = process.events.lastOrNull { it.status == "running" }?.label
         ?: process.events.lastOrNull()?.label

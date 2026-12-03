@@ -21,7 +21,9 @@ import { AgentApprovalMenu } from './components/AgentApprovalMenu';
 import { GlassSurface } from './components/GlassSurface';
 import { displayedReply, ExecutionDetails } from './components/ExecutionDetails';
 import { AgentArtifactCards } from './components/AgentArtifactCards';
+import { ProactiveProposalCard } from './components/ProactiveProposalCard';
 import { conversationArtifacts } from './conversationArtifacts';
+import { assistanceThreads } from './assistanceThreads';
 import { ConversationRail } from './components/ConversationRail';
 import { hasFileTransfer, ImageInputController } from './imageInput';
 import type { ImageInputContext, ImageInputSnapshot } from './imageInput';
@@ -68,6 +70,7 @@ type DisplayedErrorBinding = { conversationId: string; messageId: string; error:
 const HostContext = createContext<{ dispatch: Dispatch; conversationId: string; busy: boolean; canBudget?: boolean;
   focusRequest?: { id: string; serial: number }; findMatches?: Set<string>; findMatchId?: string;
   artifactsByMessage?: Map<string, AgentArtifact[]>; canExportArtifact?: boolean;
+  assistance?: ReturnType<typeof assistanceThreads>;
   displayedError?: DisplayedErrorBinding }>({ dispatch: () => false, conversationId: '', busy: false });
 
 function guidanceShownGlobally(text: string | undefined, messageId: string, conversationId: string,
@@ -245,7 +248,7 @@ function MessageImageAttachment({ conversationId, messageId, imageId, imageRevis
 function ChatMessageView() {
   const message = useAuiState((value) => value.message);
   const { dispatch, focusRequest, conversationId, busy, findMatches, findMatchId, displayedError,
-    artifactsByMessage, canExportArtifact } = useContext(HostContext);
+    artifactsByMessage, canExportArtifact, assistance } = useContext(HostContext);
   const rawText = message.content.filter((part) => part.type === 'text').map((part) => part.text).join('\n');
   const meta = message.metadata.custom as { source?: string; screen_event?: ScreenEvent; selection_context?: SelectionSource; request_status?: string; retryAvailable?: boolean; retryStatus?: string;
     agent_error_code?: string; agent_error?: string;
@@ -253,7 +256,8 @@ function ChatMessageView() {
     image_thumbnail?: ImageThumbnail; image_thumbnail_error?: string; execution?: ExecutionTrace;
     streaming_status?: 'streaming' | 'interrupted' };
   const isUser = message.role === 'user';
-  const artifacts = artifactsByMessage?.get(message.id);
+  const artifacts = artifactsByMessage?.get(message.id)?.filter(file => !assistance?.movedFilesByReply.get(message.id)?.has(file.reference));
+  const linked = assistance?.members.has(message.id);
   const text = isUser ? rawText : displayedReply(rawText, meta.execution);
   const isCamera = meta?.source === 'proactive_camera' || meta?.screen_event?.source_kind === 'camera';
   const isPerception = isCamera || meta?.source === 'proactive_screen';
@@ -281,7 +285,7 @@ function ChatMessageView() {
     data-stream-state={meta.streaming_status} aria-busy={meta.streaming_status === 'streaming' || undefined}>
     {!isUser && <span className="assistant-avatar"><img src={whaleAvatar} alt="鲸鱼娘" draggable={false} /></span>}
     <div className="message-body">
-      {!isUser && meta.execution && <ExecutionDetails execution={meta.execution} />}
+      {!isUser && !linked && meta.execution && <ExecutionDetails execution={meta.execution} />}
       {!isUser && isPerception && meta.screen_event && <div className="screen-event" data-source-kind={isCamera ? 'camera' : 'screen'}>
         <button className="event-toggle" data-testid="screen-event-toggle" type="button" onClick={() => {
           setExpanded((value) => !value);
@@ -300,7 +304,22 @@ function ChatMessageView() {
         <MessageImageAttachment key={`${conversationId}:${message.id}:${meta.image_id}:${meta.image_revision ?? 0}`}
           conversationId={conversationId} messageId={message.id} imageId={meta.image_id} imageRevision={meta.image_revision ?? 0} thumbnail={meta.image_thumbnail}
           error={meta.image_thumbnail_error} unavailable={meta.image_unavailable} />}
-      <div className="markdown"><Markdown text={text} /></div>
+      {linked && isUser ? <details className="assistance-request" open={findMatchId === message.id || undefined}>
+        <summary>查看已确认的请求</summary><div className="markdown"><Markdown text={text} /></div>
+      </details> : <div className="markdown"><Markdown text={text} /></div>}
+      {!isUser && isPerception && !isCamera && meta.screen_event?.proposal && (
+        <ProactiveProposalCard
+          key={`${conversationId}:${message.id}`}
+          conversationId={conversationId}
+          messageId={message.id}
+          event={meta.screen_event}
+          proposal={meta.screen_event.proposal}
+          thread={assistance?.byProposal.get(message.id)}
+          canSave={canExportArtifact === true}
+          busy={busy}
+          dispatch={dispatch}
+        />
+      )}
       {!isUser && !!artifacts?.length && <AgentArtifactCards key={`${conversationId}:${message.id}`} artifacts={artifacts}
         conversationId={conversationId} enabled={canExportArtifact === true} dispatch={dispatch} />}
       {!isUser && meta.streaming_status === 'streaming' && <span className="streaming-indicator" role="status" aria-label="正在生成回复"><LoaderCircle size={13} className="spin" aria-hidden="true" /></span>}
@@ -332,7 +351,7 @@ function ChatMessageView() {
         <IconButton label={copied ? '已复制' : '复制消息'} onClick={copy}>{copied ? <Check size={15} /> : <Copy size={15} />}</IconButton>
       </div>}
     </div>
-    {isUser && meta.execution && <div className="execution-user-result">
+    {isUser && !linked && meta.execution && <div className="execution-user-result">
       <span className="assistant-avatar"><img src={whaleAvatar} alt="鲸鱼娘" draggable={false} /></span>
       <ExecutionDetails execution={meta.execution} />
     </div>}
@@ -568,11 +587,12 @@ export function App() {
     state.errorAction, state.errorRetryStatus]);
   const deliveries = useMemo(() => conversationArtifacts(state.messages, state.agentArtifacts),
     [state.messages, state.agentArtifacts]);
+  const assistance = useMemo(() => assistanceThreads(state.messages, state.agentArtifacts), [state.messages, state.agentArtifacts]);
   const hostContext = useMemo(() => ({ dispatch, conversationId: state.conversationId,
     busy: state.busy, canBudget: state.canBudget, focusRequest: state.focusRequest, findMatches, findMatchId, displayedError,
-    artifactsByMessage: deliveries.byMessage, canExportArtifact: state.canExportArtifact }),
+    artifactsByMessage: deliveries.byMessage, canExportArtifact: state.canExportArtifact, assistance }),
   [dispatch, state.conversationId, state.busy, state.canBudget, state.focusRequest, findMatches, findMatchId, displayedError,
-    deliveries.byMessage, state.canExportArtifact]);
+    deliveries.byMessage, state.canExportArtifact, assistance]);
   const moveFind = useCallback((direction: number) => {
     if (!findIds.length) return;
     setFindPosition((value) => (Math.min(value, findIds.length - 1) + direction + findIds.length) % findIds.length);
@@ -748,7 +768,7 @@ export function App() {
     let legacyRequest: string | undefined;
     messages.forEach((item) => {
       if (item.role === 'user') {
-        legacyRequest = users.has(item.id) && !linkedUsers.has(item.id) ? item.id : undefined;
+        legacyRequest = users.has(item.id) && !linkedUsers.has(item.id) && !assistance.members.has(item.id) ? item.id : undefined;
       } else if ((!item.source || item.source === 'assistant') && legacyRequest !== undefined && item.metadata?.reply_to === undefined) {
         requests.set(item.id, legacyRequest);
         legacyRequest = undefined;
@@ -787,7 +807,7 @@ export function App() {
       convertedMessageCache.current.set(item, { execution, message: converted });
       return converted;
     });
-  }, [state.messages]);
+  }, [state.messages, assistance.members]);
 
   const runtimeMessages = useMemo<ThreadMessageLike[]>(() => {
     const preview = state.streamingReply;

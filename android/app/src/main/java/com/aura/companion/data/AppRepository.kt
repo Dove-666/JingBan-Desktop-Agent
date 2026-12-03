@@ -560,7 +560,7 @@ class AppRepository internal constructor(
                         require(database.getSetting("selected_conversation") == conversationId) { "会话已切换，请重新选择文件" }
                         val chunk = call("artifact.get", JSONObject().put("conversation_id", conversationId)
                             .put("reference", reference).put("offset", offset).put("limit", 262144))
-                        require(parseAgentArtifact(chunk)?.copy(messageId = null) == original.copy(messageId = null) && (chunk.opt("offset") is Int || chunk.opt("offset") is Long) &&
+                        require(parseAgentArtifact(chunk)?.copy(messageId = null, contentCheck = null) == original.copy(messageId = null, contentCheck = null) && (chunk.opt("offset") is Int || chunk.opt("offset") is Long) &&
                             chunk.getLong("offset") == offset && (chunk.opt("total_bytes") is Int || chunk.opt("total_bytes") is Long) &&
                             chunk.getLong("total_bytes") == original.bytes) { "文件元信息发生变化，下载已停止" }
                         val encoded = chunk.opt("data_base64") as? String ?: error("文件内容无效")

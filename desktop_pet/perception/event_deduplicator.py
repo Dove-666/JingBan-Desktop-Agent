@@ -1,4 +1,4 @@
-"""A bounded, expiring set of events actually presented to the user."""
+"""A bounded, expiring set of events and perceptual frames actually handled."""
 
 from collections import OrderedDict
 import math
@@ -12,6 +12,7 @@ class EventDeduplicator:
         self.max_entries = max_entries
         self.ttl_seconds = float(ttl_seconds)
         self._events: OrderedDict[str, float] = OrderedDict()
+        self._frames: OrderedDict[tuple[str, int, tuple[int, int, int]], float] = OrderedDict()
         self._last_now: float | None = None
 
     @staticmethod
@@ -29,6 +30,9 @@ class EventDeduplicator:
         for key, recorded_at in list(self._events.items()):
             if now - recorded_at >= ttl_seconds:
                 del self._events[key]
+        for key, recorded_at in list(self._frames.items()):
+            if now - recorded_at >= ttl_seconds:
+                del self._frames[key]
 
     def is_duplicate(self, event_key: str, now: float, ttl_seconds: float | None = None) -> bool:
         ttl = self.ttl_seconds if ttl_seconds is None else ttl_seconds
@@ -49,6 +53,41 @@ class EventDeduplicator:
         while len(self._events) > self.max_entries:
             self._events.popitem(last=False)
 
+    def remember_frame(self, scope: str, dhash: int, mean_rgb: tuple[int, int, int], now: float) -> None:
+        self._prepare(now, self.ttl_seconds)
+        clean_scope = str(scope or "").strip().casefold()
+        if not clean_scope:
+            return
+        rgb = (int(mean_rgb[0]), int(mean_rgb[1]), int(mean_rgb[2]))
+        key = (clean_scope, int(dhash), rgb)
+        self._frames[key] = float(now)
+        self._frames.move_to_end(key)
+        while len(self._frames) > self.max_entries:
+            self._frames.popitem(last=False)
+
+    def is_similar_frame(self, scope: str, dhash: int, mean_rgb: tuple[int, int, int], now: float, *,
+                         max_distance: int = 5, max_color_diff: int = 24,
+                         ttl_seconds: float | None = None) -> bool:
+        ttl = self.ttl_seconds if ttl_seconds is None else ttl_seconds
+        self._validate_seconds(ttl)
+        self._prepare(now, ttl)
+        clean_scope = str(scope or "").strip().casefold()
+        if not clean_scope:
+            return False
+        rgb = (int(mean_rgb[0]), int(mean_rgb[1]), int(mean_rgb[2]))
+        target_hash = int(dhash)
+        for key in reversed(list(self._frames.keys())):
+            item_scope, item_hash, item_rgb = key
+            if item_scope != clean_scope:
+                continue
+            if (item_hash ^ target_hash).bit_count() <= max_distance and max(
+                abs(a - b) for a, b in zip(item_rgb, rgb)
+            ) <= max_color_diff:
+                self._frames.move_to_end(key)
+                return True
+        return False
+
     def reset(self) -> None:
         self._events.clear()
+        self._frames.clear()
         self._last_now = None

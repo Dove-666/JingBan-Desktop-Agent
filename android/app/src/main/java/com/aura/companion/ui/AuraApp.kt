@@ -273,6 +273,9 @@ internal fun AuraApp(state: UiState, actions: UiActions, draftStore: DraftStore?
                                 ConversationMessages(state.messages, Modifier.weight(1f), actions::retryMessage, actions::openImage,
                                     phoneAvailable = state.directApi.available, interaction = interaction,
                                     interactionBusy = state.agentInteractionBusy, onAnswer = actions::answerAgentInteraction,
+                                    showDeliveryReconnect = state.paired && state.connection in setOf(ConnectionState.DISCONNECTED,
+                                        ConnectionState.ERROR) && state.messages.any { it.desktopAgent },
+                                    onReconnect = actions::reconnect,
                                     artifacts = state.agentArtifacts, artifactDownloading = state.artifactDownloading, onSaveArtifact = actions::saveArtifact)
                             }
                         }
@@ -359,7 +362,8 @@ internal fun ConversationMessages(messages: List<UiMessage>, modifier: Modifier,
                                  interaction: UiAgentInteraction? = null, interactionBusy: Boolean = false,
                                  onAnswer: (String, UiAgentAnswer, (Boolean) -> Unit) -> Unit = { _, _, answer -> answer(false) },
                                  artifacts: List<UiAgentArtifact> = emptyList(), artifactDownloading: String? = null,
-                                 onSaveArtifact: (String) -> Unit = {}) {
+                                 onSaveArtifact: (String) -> Unit = {},
+                                 showDeliveryReconnect: Boolean = false, onReconnect: () -> Unit = {}) {
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var followLatest by remember { mutableStateOf(true) }
@@ -382,8 +386,9 @@ internal fun ConversationMessages(messages: List<UiMessage>, modifier: Modifier,
     // A trailing anchor reaches the newest text even when the last reply is taller
     // than the screen. Scrolling to the reply itself would reset it to its beginning.
     val deliveries = remember(messages, artifacts) { conversationArtifacts(messages, artifacts) }
-    val tailIndex = messages.size + (if (deliveries.unassigned.isNotEmpty()) 1 else 0) + if (interaction != null) 1 else 0
-    LaunchedEffect(messages.lastOrNull()?.id, messages.lastOrNull()?.content, messages.lastOrNull()?.status, interaction?.id, artifacts) {
+    val tailIndex = messages.size + (if (deliveries.unassigned.isNotEmpty()) 1 else 0) +
+        (if (interaction != null) 1 else 0) + (if (showDeliveryReconnect) 1 else 0)
+    LaunchedEffect(messages.lastOrNull()?.id, messages.lastOrNull()?.content, messages.lastOrNull()?.status, interaction?.id, artifacts, showDeliveryReconnect) {
         withFrameNanos { }
         if (followLatest && !listState.isScrollInProgress) {
             listState.scrollToItem(tailIndex)
@@ -395,6 +400,8 @@ internal fun ConversationMessages(messages: List<UiMessage>, modifier: Modifier,
         verticalArrangement = Arrangement.spacedBy(28.dp)) {
         if (deliveries.unassigned.isNotEmpty()) item(key = "earlier-deliveries") {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("此会话的其他文件", style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant)
                 deliveries.unassigned.forEach { AgentArtifactCard(it, artifactDownloading, onSaveArtifact) }
             }
         }
@@ -409,6 +416,14 @@ internal fun ConversationMessages(messages: List<UiMessage>, modifier: Modifier,
         interaction?.let { pending -> item(key = "agent-question:${pending.id}") {
             AgentInteractionCard(pending, interactionBusy, onAnswer)
         } }
+        if (showDeliveryReconnect) item(key = "delivery-reconnect") {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("连接电脑后可刷新交付文件", Modifier.weight(1f),
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = onReconnect, modifier = Modifier.heightIn(min = 48.dp)) { Text("重新连接") }
+            }
+        }
         item(key = "conversation-tail") { Spacer(Modifier.fillMaxWidth().height(1.dp).testTag("conversation-tail")) }
     }
     if (!followLatest && listState.canScrollForward) {

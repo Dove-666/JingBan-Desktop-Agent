@@ -35,9 +35,7 @@ class ArchiveMutationReadbackTests(unittest.TestCase):
         self.cid = str(uuid4())
         self.store.append_message(self.cid, "user", "OWNED_ORIGINAL", "user", message_id=str(uuid4()))
         settings = isolated_settings(root / "settings.ini", MemoryCredentialBackend())
-        with patch("desktop_pet.chat_controller.capture_execution_runtime", side_effect=AssertionError("No machine execution config")), \
-             patch("desktop_pet.chat_controller.capture_office_runtime", side_effect=AssertionError("No machine office config")):
-            self.chat = ChatController(settings, store=self.store, metadata_client_factory=lambda: None)
+        self.chat = ChatController(settings, store=self.store, metadata_client_factory=lambda: None)
         self.chat.open_conversation(self.cid)
         self.pump(lambda: not self.chat.history_loading)
         self.pump(lambda: not self.chat._runner._tasks)

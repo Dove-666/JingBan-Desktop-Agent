@@ -11,7 +11,7 @@ from unittest.mock import patch
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QTextBoundaryFinder, Qt
 from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QSignalSpy, QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMenu
 
 from desktop_pet.config import PetConfig
 from desktop_pet.bubble import LONG_REPLY_NOTICE, MAX_VISIBLE_MS
@@ -453,6 +453,98 @@ class SpeechBubbleTests(unittest.TestCase):
         controller.respond(COMMENT_160 * 8, "neutral")
         self.assertFalse(self.bubble.isVisible(), "Unlinked ordinary chat must also suppress long speech")
         self.assertEqual(self.bubble._text, "")
+
+    def test_proactive_proposal_card_buttons_theme_and_reset(self):
+        proposal = {
+            "intent": "diagnose_error",
+            "title": "排查并修复 Python 依赖缺失",
+            "draft_prompt": "检查缺失模块并给出最小修复方案。",
+            "risk_hint": "仅在确认后读取项目配置并检查环境",
+            "status": "pending",
+        }
+        link = {
+            "conversation_id": "conv-prop",
+            "message_id": "msg-prop",
+            "source_kind": "screen",
+            "event_type": "error",
+            "proposal": proposal,
+        }
+        actions = QSignalSpy(self.bubble.proposal_action_requested)
+        opens = QSignalSpy(self.bubble.conversation_requested)
+        implicit_feedback = QSignalSpy(self.bubble.feedback_observed)
+
+        for choice in ("agent", "explain", "dismiss"):
+            with self.subTest(choice=choice):
+                self.bubble.say("看到终端缺依赖报错了，要我帮忙排查吗？", 18000, conversation_link=link)
+                self.app.processEvents()
+                self.assertTrue(self.bubble.isVisible())
+                self.assertIsNotNone(self.bubble._proposal)
+                self.assertFalse(self.bubble.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+                self.assertTrue(self.bubble.hasMouseTracking())
+                for target in ("agent", "explain", "dismiss", "close"):
+                    rect = self.bubble.proposal_button_rect(target)
+                    self.assertFalse(rect.isEmpty(), target)
+                    self.assertTrue(QRectF(self.bubble.rect()).contains(rect), target)
+                pos = self.bubble.proposal_button_rect(choice).center().toPoint()
+                QTest.mouseClick(self.bubble, Qt.MouseButton.LeftButton, pos=pos)
+                self.assertFalse(self.bubble.isVisible())
+
+        self.assertEqual([actions.at(i) for i in range(actions.count())], [
+            ["conv-prop", "msg-prop", "agent"],
+            ["conv-prop", "msg-prop", "explain"],
+            ["conv-prop", "msg-prop", "dismiss"],
+        ])
+        self.assertEqual(opens.count(), 0)
+
+        # Close button dismisses without emitting either proposal action or conversation request.
+        self.bubble.say("再确认一次：", 18000, conversation_link=link)
+        self.app.processEvents()
+        QApplication.sendEvent(self.bubble, QEvent(QEvent.Type.Enter))
+        self.assertTrue(self.bubble._hover_paused)
+        self.assertFalse(self.bubble.hide_timer.isActive())
+        with patch("desktop_pet.bubble.current_theme", return_value="dark"):
+            self.bubble._theme_changed("dark")
+            self.bubble._ensure_text_layer()
+            self.assertFalse(self.bubble.grab().isNull())
+        self.bubble._theme_changed("light")
+        QTest.mouseClick(self.bubble, Qt.MouseButton.LeftButton,
+                         pos=self.bubble.proposal_button_rect("close").center().toPoint())
+        self.assertFalse(self.bubble.isVisible())
+        self.assertEqual(actions.count(), 3)
+        self.assertEqual(opens.count(), 0)
+
+        # Clicking body text outside action buttons opens the linked conversation.
+        self.bubble.say("点击主体区域查看详情。", 18000, conversation_link=link)
+        self.app.processEvents()
+        QTest.mouseClick(self.bubble, Qt.MouseButton.LeftButton,
+                         pos=self.bubble._text_rect.center().toPoint())
+        self.assertFalse(self.bubble.isVisible())
+        self.assertEqual(opens.count(), 1)
+        self.assertEqual(opens.at(0), ["conv-prop", "msg-prop"])
+        self.bubble.say("稍后在聊天中处理", 18000, conversation_link=link)
+        self.bubble._timeout_dismiss()
+        self.assertEqual(implicit_feedback.count(), 0)
+        self.assertEqual(actions.count(), 3)
+
+        for index, choice in enumerate(("snooze_app", "less_often")):
+            self.bubble.say("选择之后的提醒方式", 18000, conversation_link=link)
+            QTest.mouseClick(self.bubble, Qt.MouseButton.LeftButton,
+                             pos=self.bubble.proposal_button_rect("preferences").center().toPoint())
+            menu = QApplication.activePopupWidget()
+            self.assertIsInstance(menu, QMenu)
+            menu.actions()[index].trigger()
+            menu.close()
+            self.assertEqual(actions.at(actions.count()-1), ["conv-prop", "msg-prop", choice])
+            self.assertFalse(self.bubble.isVisible())
+        self.assertEqual(implicit_feedback.count(), 0)
+
+        # Ordinary feedback clears proposal geometry and restores transparent passthrough.
+        self.bubble.say("普通反馈", 5000)
+        self.assertIsNone(self.bubble._proposal)
+        self.assertTrue(self.bubble.proposal_button_rect("agent").isEmpty())
+        self.assertTrue(self.bubble.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents))
+        self.assertFalse(self.bubble.hasMouseTracking())
+
 
 
 if __name__ == "__main__":

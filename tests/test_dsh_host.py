@@ -254,7 +254,8 @@ class DshHostTests(unittest.TestCase):
                 result = self.run_task(task)
                 self.assertEqual(result.status, "needs_user")
                 self.assertEqual(result.artifacts, ())
-                self.assertTrue(result.reply.startswith("文件已生成"))
+                self.assertEqual(result.delivery["availability"], "missing")
+                self.assertIn("未登记", result.reply)
                 self.assertEqual(self.service.artifacts(self.cid), [])
 
     def test_model_text_path_does_not_create_a_download(self):

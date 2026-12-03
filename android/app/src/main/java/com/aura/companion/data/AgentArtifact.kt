@@ -6,7 +6,8 @@ import java.io.File
 
 /** Public immutable delivery reference. Never a desktop filesystem path. */
 data class AgentArtifact(val reference: String, val name: String, val mime: String,
-    val bytes: Long, val sha256: String, val verificationScope: String, val messageId: String? = null)
+    val bytes: Long, val sha256: String, val verificationScope: String, val messageId: String? = null,
+    val contentCheck: String? = null)
 data class DownloadedArtifact(val artifact: AgentArtifact, val file: File)
 
 internal const val MAX_ARTIFACT_BYTES = 16L * 1024 * 1024
@@ -24,7 +25,10 @@ internal fun parseAgentArtifact(raw: JSONObject?): AgentArtifact? {
         (bytes !is Int && bytes !is Long) || (bytes as Number).toLong() !in 0..MAX_ARTIFACT_BYTES ||
         !sha.matches(Regex("[0-9a-f]{64}")) || scope.length > 160 || scope.any { it.code < 32 }) return null
     val messageId = raw.optionalString("message_id")?.takeIf { AppRepository.canonicalUuid(it) }
-    return AgentArtifact(reference, name, mime, bytes.toLong(), sha, scope, messageId)
+    val contentCheck = (raw.opt("content_check") as? String)?.takeIf {
+        it == "category_minutes_passed" || it == "category_minutes_failed"
+    }
+    return AgentArtifact(reference, name, mime, bytes.toLong(), sha, scope, messageId, contentCheck)
 }
 
 internal fun parseAgentArtifacts(raw: JSONArray?): List<AgentArtifact> =
