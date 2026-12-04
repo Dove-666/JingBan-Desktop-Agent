@@ -8,7 +8,7 @@
 
 鲸鱼娘住在桌面上：你可以拖动、互动、换角色，与她聊文字或图片；开启屏幕感知后，她会结合当前画面选择表情或评论。Android 伴侣让你在手机继续聊天、同步角色和记录，也能把任务交给正在运行的电脑。
 
-[公开安装包（旧版）](https://github.com/Dove-666/JingBan-Desktop-Agent/releases) · [课程终版源码](https://github.com/Dove-666/JingBan-Desktop-Agent/tree/9a6b7847368e550725d01965bbf01c65ac4396b5) · [开始使用](docs/GETTING_STARTED.md) · [电脑 Agent](docs/ON_DEMAND_AGENT.md) · [Android](android/README.md)
+[下载安装](https://github.com/Dove-666/JingBan-Desktop-Agent/releases/latest) · [课程终版源码](https://github.com/Dove-666/JingBan-Desktop-Agent/tree/9a6b7847368e550725d01965bbf01c65ac4396b5) · [开始使用](docs/GETTING_STARTED.md) · [电脑 Agent](docs/ON_DEMAND_AGENT.md) · [Android](android/README.md)
 
 ## 能做什么
 
@@ -25,13 +25,13 @@
 
 ## 安装和第一次使用
 
-1. 体验已发布版本：到 [v1.1.1 发布页](https://github.com/Dove-666/JingBan-Desktop-Agent/releases/tag/v1.1.1) 下载。Windows 1.1.1 运行 `鲸伴安装.exe`；Android 1.21.1 下载 `鲸伴.apk`。
+1. 在 [v1.1.2 发布页](https://github.com/Dove-666/JingBan-Desktop-Agent/releases/tag/v1.1.2) 下载。Windows 1.1.2 使用 `Jingban-Setup.exe`，Android 1.21.2 使用通用包 `Jingban.apk`。
 2. 点击桌宠打开聊天，在 **设置 → 模型与 API** 填入自己的 API 地址、模型名称和密钥。聊天与电脑任务共用这套配置。
 3. 直接开始聊天。需要工具时切到 **电脑 Agent**；需要手机接续时，在电脑开启远程连接，再用手机完成配对。
 
 安装包自带运行组件，不需要安装 Python 或 Node。升级前保存草稿，从系统托盘完整退出旧程序。
 
-**课程设计终版：Windows 1.1.2 / Android 1.21.2。** [终版源码](https://github.com/Dove-666/JingBan-Desktop-Agent/tree/9a6b7847368e550725d01965bbf01c65ac4396b5)已合并；公开下载页的上述安装包不是课程终版。验收请使用终版安装包，或按下文说明从终版源码构建。
+**课程设计终版：Windows 1.1.2 / Android 1.21.2。** [终版源码](https://github.com/Dove-666/JingBan-Desktop-Agent/tree/9a6b7847368e550725d01965bbf01c65ac4396b5)已合并。上方发布页提供与课程终版对应的两个安装包及 SHA-256 校验和。
 
 **模型和权限：** 普通聊天需要可用的兼容 API；图片理解和电脑视觉操作需要模型支持图片输入，Agent 还需要工具调用能力。屏幕感知在新配置中默认开启，配置 API 后符合条件的画面会发送到你选择的服务商，可在设置关闭。电脑任务按当前 Windows 用户权限运行，操作目录不是系统沙箱；执行前可以选择「请求批准」「帮我批准」或「完全访问权限」。
 
