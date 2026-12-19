@@ -138,7 +138,7 @@ class NativeUiPolishTests(unittest.TestCase):
     def test_compact_tray_routes_actions_without_changing_camera_consent(self):
         session, tray = self.tray()
         labels = [action.text() for action in tray.menu.actions() if not action.isSeparator()]
-        self.assertEqual(labels, ["设置", "远程连接", "显示桌宠", "关闭屏幕感知", "退出"])
+        self.assertEqual(labels, ["设置", "远程连接", "显示桌宠", "关闭屏幕感知", "演示模式（暂停屏幕和摄像头）", "退出"])
         tray.settings_action.trigger()
         tray.remote_action.trigger()
         session.open_settings.assert_called_once()
@@ -159,7 +159,7 @@ class NativeUiPolishTests(unittest.TestCase):
         session, tray = self.tray()
         session.perception.set_paused(True)
         self.assertTrue(session.perception.paused)
-        self.assertEqual(tray.screen_action.text(), "开启屏幕感知")
+        self.assertEqual(tray.screen_action.text(), "恢复屏幕感知")
         tray.screen_action.trigger()
         self.assertFalse(session.perception.paused)
         self.assertTrue(session.perception.settings.enabled)

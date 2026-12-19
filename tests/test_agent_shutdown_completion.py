@@ -98,6 +98,7 @@ class AgentShutdownCompletionTests(unittest.TestCase):
 
     def setUp(self):
         workspace_root = Path(__file__).resolve().parents[1] / "agent_workspace"
+        workspace_root.mkdir(exist_ok=True)
         self.temporary = tempfile.TemporaryDirectory(prefix="aura-completion-owned-", dir=workspace_root)
         self.root = Path(self.temporary.name)
         self.releases = []

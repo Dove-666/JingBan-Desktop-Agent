@@ -44,6 +44,19 @@ class RequestedPerceptionDefaultsTests(unittest.TestCase):
         self.app.processEvents()
         self.directory.cleanup()
 
+    def test_windows_package_guide_matches_new_profile_consent(self):
+        from tools.build_windows_release import app_version, write_guides
+
+        for settings in (self.manager.load_perception_settings(), self.manager.load_camera_settings()):
+            self.assertFalse(settings.enabled)
+            self.assertFalse(settings.allow_remote)
+        write_guides(self.path.parent, app_version())
+        guide = (self.path.parent / "使用说明.txt").read_text(encoding="utf-8-sig")
+        self.assertIn("默认关闭屏幕观察、摄像头和画面发送", guide)
+        self.assertIn("演示模式", guide)
+        self.assertIn("隐藏角色不会暂停观察", guide)
+        self.assertNotIn("默认开启屏幕观察", guide)
+
     def test_new_profile_loads_requested_screen_values_without_writing_settings(self):
         actual = self.manager.load_perception_settings()
         self.assertEqual((actual.enabled, actual.allow_remote, actual.commentary_mode,

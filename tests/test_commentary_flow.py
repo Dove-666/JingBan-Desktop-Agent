@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 import unittest
 
@@ -241,20 +242,26 @@ class CommentaryFlowTests(unittest.TestCase):
         with MockApiServer() as server:
             self.prepare_preview(server)
             self.chat.emotion_requested.connect(self.character.set_expression)
-            server.enqueue(media_event(), delay=0.65)
-            self.assertTrue(self.controller.comment_current_preview())
-            spin_until(server.received.is_set)
-            server.enqueue('{"reply":"先回答用户的新消息。","emotion":"talking"}')
-            self.assertTrue(self.chat.send("这条新消息比旧预览更优先。"))
-            spin_until(lambda: not self.chat.busy)
-            self.assertTrue(self.controller.busy)
-            self.assertEqual(self.character.expression, "talking")
-            chat_bubble = self.pet.bubble._text
-            # Missing talking art can itself show a local feedback bubble.
-            # Hide that existing feedback to detect a newly played comment.
-            self.pet.bubble.hide()
-            # A simple chat.busy check would now allow the older comment to
-            # overwrite the response. The request's chat revision must differ.
+            # Keep the preview in flight until the newer chat reply is visible.
+            # The order is part of this test, independent of HTTP and UI speed.
+            release_preview = threading.Event()
+            server.enqueue(media_event(), release=release_preview)
+            try:
+                self.assertTrue(self.controller.comment_current_preview())
+                spin_until(server.received.is_set)
+                server.enqueue('{"reply":"先回答用户的新消息。","emotion":"talking"}')
+                self.assertTrue(self.chat.send("这条新消息比旧预览更优先。"))
+                spin_until(lambda: not self.chat.busy)
+                self.assertTrue(self.controller.busy)
+                self.assertEqual(self.character.expression, "talking")
+                chat_bubble = self.pet.bubble._text
+                # Missing talking art can itself show a local feedback bubble.
+                # Hide that existing feedback to detect a newly played comment.
+                self.pet.bubble.hide()
+                # A simple chat.busy check would now allow the older comment to
+                # overwrite the response. The request's chat revision must differ.
+            finally:
+                release_preview.set()
             self.wait_for_result()
             self.assertEqual(len(server.requests), 2)
             self.assertEqual(self.controller.history[-1]["原因"], "user_busy")

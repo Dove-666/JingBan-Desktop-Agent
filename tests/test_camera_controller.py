@@ -326,7 +326,7 @@ class CameraControllerTests(unittest.TestCase):
         screen_observer.produce()
         screen_analyzer = HeldCameraAnalyzer()
         self.analyzers.append(screen_analyzer)
-        self.store.screen = PerceptionSettings(enabled=True, allow_remote=True)
+        self.store.screen = PerceptionSettings(enabled=True, allow_remote=True, remote_origin="http://127.0.0.1:9")
         screen = PerceptionController(self.store, self.pet, self.chat, observer=screen_observer,
                                       analyzer_factory=lambda: screen_analyzer, clock=lambda: 1000.)
         self.controllers.append(screen)

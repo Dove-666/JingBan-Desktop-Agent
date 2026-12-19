@@ -19,11 +19,15 @@ from tests.test_perception_integration import AdjustableClock, SyntheticScene
 class MemorySettings:
     def __init__(self):
         self.settings = PerceptionSettings(enabled=True, allow_remote=True,
+                                           remote_origin="http://127.0.0.1:1",
                                            speech_cooldown_seconds=180, max_speeches_per_hour=6)
         self.saves = 0
 
     def load_perception_settings(self):
         return self.settings
+
+    def load_api_settings(self):
+        return ApiSettings("http://127.0.0.1:1/v1", "fixture")
 
     def save_perception_settings(self, settings):
         self.settings = settings
@@ -58,7 +62,7 @@ class PerceptionDeliveryBudgetTests(unittest.TestCase):
         self.scene = SyntheticScene()
         self.replies = []
         self.pet = SimpleNamespace(pet=SimpleNamespace(animation=SimpleNamespace(state=AnimationState.IDLE)),
-            respond=lambda *args, **kwargs: self.replies.append((args, kwargs)), play_motion=lambda *_: None)
+            respond=lambda *args, **kwargs: self.replies.append((args, kwargs)) or True, play_motion=lambda *_: None)
         self.controller = PerceptionController(self.settings, self.pet, self.chat, observer=self.scene.observer(), clock=self.clock)
         self.controller._timer.stop()
         self.event = ContextEvent("interesting", "Synthetic chart", "Synthetic comment", "happy", .9, .95, "unique-chart")
@@ -108,7 +112,7 @@ class PerceptionDeliveryBudgetTests(unittest.TestCase):
         self.chat.screen_comment_finished.emit(reference, "")
         self.assertEqual(self.replies, [])
         self.assertEqual(len(self.controller.agent._speeches), 0)
-        self.assertTrue(self.controller.deduplicator.is_duplicate("event:" + self.event.event_key, self.clock()))
+        self.assertFalse(self.controller.deduplicator.is_duplicate("event:" + self.event.event_key, self.clock()))
         self.assertEqual(self.controller.history[-1]["原因"], "saved_only")
 
     def test_manual_comment_does_not_consume_automatic_budget(self):
@@ -116,6 +120,18 @@ class PerceptionDeliveryBudgetTests(unittest.TestCase):
         self.chat.screen_comment_finished.emit(reference, "")
         self.assertEqual(len(self.replies), 1)
         self.assertEqual(len(self.controller.agent._speeches), 0)
+
+    def test_wrong_source_or_session_cannot_consume_completion_and_failed_show_is_free(self):
+        reference = self.schedule()
+        for overrides in ({"source_kind": "camera"}, {"conversation_id": "other"}):
+            self.chat.screen_comment_finished.emit({**reference, **overrides}, "")
+            self.assertTrue(self.controller.busy)
+            self.assertFalse(self.replies)
+        self.pet.respond = lambda *args, **kwargs: False
+        self.chat.screen_comment_finished.emit(reference, "")
+        self.assertFalse(self.controller.busy)
+        self.assertEqual(self.controller.history[-1]["原因"], "saved_only")
+        self.assertFalse(self.controller.agent._speeches)
 
     def test_window_change_during_save_retains_archive_without_late_bubble(self):
         for manual in (False, True):

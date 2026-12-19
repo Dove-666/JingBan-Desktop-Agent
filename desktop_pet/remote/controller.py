@@ -787,7 +787,8 @@ class RemoteController(QObject):
         if (perception is None or getattr(perception, "source_kind", "screen") != "screen"
                 or getattr(perception, "_closed", False) or getattr(perception, "paused", True)
                 or getattr(perception, "_permission_save_failed", False)
-                or not getattr(settings, "enabled", False) or not getattr(settings, "allow_remote", False)):
+                or not getattr(settings, "enabled", False) or not getattr(settings, "allow_remote", False)
+                or not getattr(perception, "remote_authorized", True)):
             raise RemoteError("desktop_permission_denied", "电脑端尚未允许屏幕读取或已暂停；请在电脑设置 → 屏幕感知中确认授权，不会自动开启。")
         return perception.observer, settings
 

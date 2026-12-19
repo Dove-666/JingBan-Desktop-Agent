@@ -3,11 +3,10 @@
 from collections import OrderedDict
 from copy import deepcopy
 from pathlib import PureWindowsPath
-from urllib.parse import urlsplit
 import threading
 import time
 import math
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from uuid import uuid4
 from datetime import datetime, timezone
 
@@ -20,15 +19,41 @@ from ..animation_controller import AnimationState
 from ..settings_manager import CredentialsError, SettingsError
 from .adaptive_engine import (
     APP_CATEGORY_LABELS, AdaptiveContext, DualModalCue, EpisodicContextBuffer, EpisodicEntry,
-    FEEDBACK_REWARDS, InteractionPreference, InterruptibilityAssessment, InterruptibilityEstimator,
+    WEAK_FEEDBACK, InteractionPreference, InterruptibilityAssessment, InterruptibilityEstimator,
     ScoreBreakdown, classify_app_category, update_preference,
 )
-from .change_detector import ChangeDetector, ChangeResult
+from .change_detector import ChangeDetector, ChangeResult, normalize_window_title
 from .context_analyzer import ContextAnalyzer, ContextEvent, PROPOSAL_KINDS
 from .decision_replay import DecisionReplay, make_decision_trace
-from .event_deduplicator import EventDeduplicator
+from .event_deduplicator import EventDeduplicator, REMINDER_LIFETIME
 from .proactive_agent import Decision, MIN_CONFIDENCE, ProactiveAgent
-from .screen_observer import ScreenObserver
+from .screen_observer import ScreenObserver, is_input_pause
+from .settings import service_identity
+
+
+@dataclass(frozen=True)
+class _RequestScope:
+    identity: str
+    started_at: float
+    expires_at: float
+    association: str = ""
+
+    def current(self, now):
+        return self.started_at <= now < self.expires_at
+
+
+@dataclass(frozen=True)
+class _CommentCommit:
+    decision: Decision
+    event_key: str
+    manual: bool
+    row: dict
+    observation: object
+    conversation_id: str
+    app_category: str
+    visibility_revision: int
+    scope: _RequestScope
+    require_pause: bool
 
 
 class _Signals(QObject):
@@ -111,6 +136,8 @@ class PerceptionController(QObject):
     preview_changed = Signal(QImage)
     history_changed = Signal(object)
     paused_changed = Signal(bool)
+    presentation_changed = Signal(bool)
+    service_changed = Signal()
     runtime_changed = Signal(object)
     adaptive_state_changed = Signal(object)
     settings_requested = Signal()
@@ -157,13 +184,18 @@ class PerceptionController(QObject):
         self._last_observation = None
         self.history = []
         self.busy = False
-        self.paused = False
+        self._paused = False
+        self.presenting = False
         self._local_observation_pending = False
         self._closed = False
+        self._context_revoked = threading.Event()
         self._worker = None
         self._pending = None
+        self._pending_scope = None
+        self._conversation_id = getattr(self.chat, "current_conversation_id", None)
         self._saving_comment = None
         self._saving_comment_revision = None
+        self._visibility_revision = getattr(getattr(self.pet_controller, "pet", None), "visibility_revision", 0)
         self._comment_commit = None
         self._preview_at = None
         self._preview_wall_time = ""
@@ -177,11 +209,16 @@ class PerceptionController(QObject):
         self._persistence_warning = ""
         self._timer = QTimer(self)
         self._timer.timeout.connect(self.poll)
+        changed = getattr(self._store, "api_service_changed", None)
+        if changed is not None:
+            changed.connect(self._service_changed)
         self.chat.busy_changed.connect(self._chat_busy)
         if hasattr(self.chat, "screen_comment_finished"):
             self.chat.screen_comment_finished.connect(self._screen_comment_finished)
         if hasattr(self.chat, "conversation_invalidated"):
             self.chat.conversation_invalidated.connect(self._conversation_invalidated)
+        if hasattr(self.chat, "conversation_changed"):
+            self.chat.conversation_changed.connect(self._conversation_changed)
         self._apply_timer()
         self._runtime_timer = QTimer(self)
         self._runtime_timer.setInterval(1000)
@@ -288,6 +325,11 @@ class PerceptionController(QObject):
             "components": {},
         })
         decision = self._last_decision_detail.to_dict() if self._last_decision_detail is not None else None
+        reason = self._last_decision_reason
+        if self._comment_commit is not None:
+            reason = "saving"
+        if decision and reason in {"saving", "save_failed", "saved_only", "not_displayed", "cancelled"}:
+            decision.update(decision_action="saving" if reason == "saving" else "quiet", decision_reason=reason)
         prefs = [
             pref.to_dict()
             for pref in sorted(self._preferences.values(), key=lambda p: (-p.trial_count, p.app_category, p.event_kind))
@@ -317,7 +359,7 @@ class PerceptionController(QObject):
         return {
             "assessment": assessment,
             "decision": decision,
-            "decision_reason": self._last_decision_reason,
+            "decision_reason": reason,
             "episodic": self.episodic_buffer.recent(8),
             "episodicCount": len(self.episodic_buffer),
             "preferences": prefs,
@@ -328,15 +370,40 @@ class PerceptionController(QObject):
 
     def remote_origin(self) -> str:
         try:
-            address = urlsplit(self._store.load_api_settings().base_url)
-            host = address.hostname
-            if address.scheme not in {"http", "https"} or not host:
-                return ""
-            if ":" in host:
-                host = f"[{host}]"
-            return f"{address.scheme}://{host}" + (f":{address.port}" if address.port else "")
-        except (AttributeError, ValueError, OSError):
+            getter = getattr(self._store, "api_origin", None)
+            return getter() if callable(getter) else service_identity(self._store.load_api_settings().base_url)
+        except (AttributeError, ValueError, TypeError, OSError):
             return ""
+
+    @property
+    def remote_authorized(self) -> bool:
+        # An unbound legacy checkbox cannot identify an approved destination.
+        approved = self.settings.approved_service
+        return bool(self.settings.allow_remote and approved and approved == self.remote_origin())
+
+    def visual_context_grant(self, base_url: str) -> threading.Event | None:
+        """Snapshot permission on the UI thread. Workers only see revocation."""
+        if (self._closed or self.paused or not self.settings.enabled or not self.remote_authorized
+                or self.remote_origin() != service_identity(base_url)):
+            return None
+        return self._context_revoked
+
+    def _service_changed(self):
+        if self._closed:
+            return
+        self.cancel_local_observation()
+        self._cancel_analysis()
+        self._dismiss_visual_bubble()
+        self._clear_prompt_context()
+        self._clear_observation()
+        self._apply_timer()
+        self.service_changed.emit()
+
+    def _dismiss_visual_bubble(self):
+        bubble = getattr(getattr(self.pet_controller, "pet", None), "bubble", None)
+        link = getattr(bubble, "_conversation_link", None)
+        if isinstance(link, dict) and link.get("source_kind") == self.source_kind:
+            bubble.dismiss()
 
     def replay_decision(self, feedback="mute_similar", repetitions=3, *, example=False):
         replay = DecisionReplay.example() if example or self._last_replay is None else self._last_replay
@@ -363,6 +430,7 @@ class PerceptionController(QObject):
                 self._record_persistence_warning("暂时无法核对应用静音记录。")
         if self._snooze_active(until):
             self._app_snoozes[name] = until
+            self.deduplicator.discard_reminder()
         else:
             self._app_snoozes.pop(name, None)
         self.adaptive_state_changed.emit(self.adaptive_snapshot())
@@ -411,45 +479,53 @@ class PerceptionController(QObject):
         self._publish_runtime()
         return True
 
-    def record_user_feedback(self, message_id: str, feedback_type: str, *,
-                             app_category: str = "", event_kind: str = "") -> dict | None:
-        if self._closed or self.source_kind != "screen":
-            return None
-        if not isinstance(feedback_type, str) or feedback_type not in FEEDBACK_REWARDS:
-            return None
-        if isinstance(message_id, str) and message_id:
-            if message_id in self._feedback_recorded:
-                return None
-            mapped = self._message_context_map.get(message_id)
-            if mapped is not None:
-                app_category, event_kind = mapped
-        if not app_category or app_category not in APP_CATEGORY_LABELS:
-            app_category = self._last_assessment.app_category if self._last_assessment else "other"
-        if not event_kind or not isinstance(event_kind, str):
-            event_kind = (self._last_decision_detail.event_kind if self._last_decision_detail else "other") or "other"
-        timestamp = datetime.now(timezone.utc).isoformat(timespec="microseconds")
-        updated = update_preference(
-            self._preferences.get((app_category, event_kind)),
-            app_category,
-            event_kind,
-            feedback_type,
-            updated_at=timestamp,
-        )
-        store = getattr(self.chat, "store", None)
-        saver = getattr(store, "record_interaction_feedback", None)
-        if callable(saver):
+    def _record_visual_signal(self, message_id, outcome, conversation_id):
+        recorder = getattr(getattr(self.chat, "store", None), "record_visual_signal", None)
+        if callable(recorder):
             try:
-                row = saver(app_category, event_kind, feedback_type, updated_at=timestamp)
+                return recorder(message_id, outcome, conversation_id=conversation_id)
+            except Exception:
+                # The separate receipt can fail after a real display. Do not retry
+                # the bubble or undo the actual speech charge in that case.
+                self._set_status("本次气泡状态未能写入本地记录。")
+        return False
+
+    def record_user_feedback(self, message_id: str, feedback_type: str, *,
+                             conversation_id=None, app_category: str = "", event_kind: str = "",
+                             from_history: bool = False) -> dict | None:
+        # A deliberate local choice in an open archive remains available
+        # during a pause. Ignore late bubble signals from the previous grant.
+        if (self._closed or (self.paused and not from_history)
+                or not isinstance(message_id, str) or not message_id or not isinstance(feedback_type, str)):
+            return None
+        if feedback_type in WEAK_FEEDBACK:
+            self._record_visual_signal(message_id, feedback_type, conversation_id)
+            return None
+        if (self.source_kind != "screen" or feedback_type not in {"mute_similar", "dismiss"}
+                or message_id in self._feedback_recorded):
+            return None
+        store = getattr(self.chat, "store", None)
+        if store is not None:
+            try:
+                row = store.record_message_feedback(message_id, feedback_type, conversation_id=conversation_id)
             except Exception:
                 self._set_status("本次提醒反馈未能保存。")
                 return None
-            if isinstance(row, dict):
-                updated = InteractionPreference(**{key: row[key] for key in InteractionPreference.__dataclass_fields__})
-        self._preferences[(app_category, event_kind)] = updated
-        if message_id:
-            self._feedback_recorded[message_id] = None
-            if len(self._feedback_recorded) > 256:
-                self._feedback_recorded.popitem(last=False)
+            if not row:
+                return None
+            updated = InteractionPreference(**row)
+        else:
+            # Archive-free hosts must supply the original event or have its
+            # saved mapping. The currently active window cannot identify it.
+            app_category, event_kind = self._message_context_map.get(message_id, (app_category, event_kind))
+            if app_category not in APP_CATEGORY_LABELS or not isinstance(event_kind, str) or not event_kind.strip():
+                return None
+            updated = update_preference(self._preferences.get((app_category, event_kind)), app_category,
+                                        event_kind, feedback_type, updated_at=datetime.now(timezone.utc).isoformat())
+        self._feedback_recorded[message_id] = None
+        if len(self._feedback_recorded) > 256:
+            self._feedback_recorded.popitem(last=False)
+        self._preferences[(updated.app_category, updated.event_kind)] = updated
         self.adaptive_state_changed.emit(self.adaptive_snapshot())
         self._publish_runtime()
         return updated.to_dict()
@@ -476,7 +552,8 @@ class PerceptionController(QObject):
         now = self._clock()
         quota = self.agent.quota_snapshot(now, self.settings, cooldown_multiplier=self._current_cooldown_multiplier())
         remaining = self._timer.remainingTime()
-        snapshot = {"enabled": self.settings.enabled, "allowRemote": self.settings.allow_remote,
+        snapshot = {"enabled": self.settings.enabled, "allowRemote": self.remote_authorized,
+                    "presenting": self.presenting, "serviceOrigin": self.remote_origin(),
                     "paused": self.paused, "busy": self.busy, "status": self.status, **quota,
                     "analysisError": self._analysis_error,
                     "permissionSaveFailed": self._permission_save_failed,
@@ -495,10 +572,28 @@ class PerceptionController(QObject):
 
     def _publish_runtime(self):
         if not self._closed:
+            # The timer may expire a reminder. It cannot cause analysis or delivery.
+            self.deduplicator.pending_reminder(self._clock())
             self.runtime_changed.emit(self.runtime_snapshot())
 
+    def _conversation_changed(self):
+        current = getattr(self.chat, "current_conversation_id", None)
+        if self._closed or self._conversation_id == current:
+            return
+        self._conversation_id = current
+        self.deduplicator.discard_reminder()
+        self.episodic_buffer.clear()
+        self._last_replay = None
+        if self.busy:
+            self._cancel_analysis()
+            self._set_status("会话已切换，已取消尚未展示的画面提醒。")
+
     def _conversation_invalidated(self, conversation_id):
-        if self._pending and self._pending[5] == conversation_id:
+        if conversation_id == self._conversation_id:
+            self.deduplicator.discard_reminder()
+            self.episodic_buffer.clear()
+        if ((self._pending and self._pending[5] == conversation_id)
+                or (self._comment_commit and self._comment_commit.conversation_id == conversation_id)):
             self._cancel_analysis()
             self._set_status("关联会话正在清空或删除，已取消这次画面分析。")
 
@@ -550,6 +645,7 @@ class PerceptionController(QObject):
     def _clear_observation(self, reason=""):
         # A private/unknown foreground must also evict the previous safe image,
         # so reopening AURA cannot accidentally redisplay an earlier title.
+        self.deduplicator.discard_reminder()
         self._last_valid_details = {}
         self.detector.reset()
         self._last_replay = None
@@ -566,6 +662,7 @@ class PerceptionController(QObject):
         self._set_preview(QImage())
 
     def _show_previous_observation(self, reason):
+        self.deduplicator.discard_reminder()
         self.details = dict(self._last_valid_details)
         self.details["preview_retained"] = not self.preview.isNull()
         self.details["status"] = (
@@ -582,33 +679,79 @@ class PerceptionController(QObject):
         self._timer.setInterval(self.settings.observation_interval_seconds * 1000)
         if self.paused:
             self._timer.stop()
-            self._set_status("屏幕感知已暂时暂停；不截图、不发起分析。可从托盘恢复，原配置保留。")
+            self._set_status("演示中，已暂停本地观察、远程分析和主动提醒。" if self.presenting else
+                             "屏幕感知已暂停，不采集、不发起分析。可在设置中恢复，原配置保留。")
         elif self.settings.enabled and not self._closed:
             self._timer.start()
-            self._set_status("本地观察已启用；等待下一次定时观察。" + ("远程分析已允许。" if self.settings.allow_remote else "远程发送关闭。"))
+            self._set_status("本地观察已启用，等待下一次定时观察。" + (
+                "远程分析已允许。" if self.remote_authorized else
+                "当前接收服务尚未授权，仅本地观察。" if self.settings.allow_remote else "远程发送关闭。"))
         else:
             self._timer.stop()
             self._set_status("屏幕感知已关闭；未截图、未外发。")
 
+    @property
+    def paused(self):
+        return self._paused or self.presenting
+
     def set_paused(self, paused):
         """A runtime privacy switch; consent and saved preferences stay explicit."""
-        if self._closed or self.paused == bool(paused):
+        if self._closed or self.presenting or self._paused == bool(paused):
             return
-        self.paused = bool(paused)
+        self._paused = bool(paused)
+        self._apply_pause()
+
+    def set_presentation_mode(self, enabled: bool):
+        """Keep each source's independent pause underneath the common privacy switch."""
+        if self._closed or not isinstance(enabled, bool) or self.presenting == enabled:
+            return
+        controllers = (self, getattr(self, "other_visual_controller", None))
+        active = [c for c in controllers if c is not None and not c._closed]
+        # Block both sources before handling any signals or device callbacks.
+        for controller in active:
+            controller.presenting = enabled
+        for controller in active:
+            controller._apply_pause()
+            controller.presentation_changed.emit(enabled)
+
+    def _apply_pause(self):
         self.cancel_local_observation()
         self._cancel_analysis()
-        self.detector.reset()
+        self._dismiss_visual_bubble()
+        if not self.paused:
+            # A failed revocation must never be undone by an older on-disk grant.
+            try:
+                saved = self._settings_loader()
+                saved.validate()
+                checked = replace(saved, enabled=saved.enabled and self.settings.enabled,
+                                  allow_remote=(saved.allow_remote and self.settings.allow_remote
+                                                and saved.remote_origin == self.settings.remote_origin))
+            except Exception:
+                checked = replace(self.settings, enabled=False, allow_remote=False)
+                self._record_persistence_warning("无法重新核对观察授权，已停止采集。", permission_failed=True)
+            if checked != self.settings:
+                self._apply_runtime_settings(checked)
+                self.paused_changed.emit(self.paused)
+                return
         self._clear_observation()
         self._apply_timer()
         self.paused_changed.emit(self.paused)
 
     def _cancel_analysis(self):
+        self._context_revoked.set()
+        self._context_revoked = threading.Event()
         self._request_id += 1
+        self.deduplicator.discard_reminder()
         worker = self._worker
         self._worker = None
         self._pending = None
         self._pending_change = None
+        self._pending_scope = None
         self._saving_comment = None
+        if self._comment_commit:
+            self._comment_commit.row.update({"动作": "quiet", "原因": "cancelled",
+                                             "状态": "已取消展示，未消耗发言次数"})
+            self._last_decision_reason = "cancelled"
         self._comment_commit = None
         self.busy = False
         if worker is not None:
@@ -623,6 +766,8 @@ class PerceptionController(QObject):
     def _apply_runtime_settings(self, settings):
         self.cancel_local_observation()
         self._cancel_analysis()
+        if not settings.enabled or not settings.allow_remote:
+            self._dismiss_visual_bubble()
         if self.source_kind == "screen" and (
                 settings.selected_window_only != self.settings.selected_window_only or
                 (self.settings.enabled and not settings.enabled) or
@@ -653,6 +798,7 @@ class PerceptionController(QObject):
             self.settings,
             enabled=False if local else self.settings.enabled,
             allow_remote=False if remote else self.settings.allow_remote,
+            remote_origin="" if remote else self.settings.remote_origin,
         )
         self._apply_runtime_settings(denied)
         scope = "本地观察" if local else "远程发送"
@@ -676,6 +822,9 @@ class PerceptionController(QObject):
             return False
         try:
             settings.validate()
+            if settings.allow_remote and not self.settings.allow_remote and not settings.remote_origin:
+                settings = replace(settings, remote_origin=self.remote_origin())
+                settings.validate()
         except (ValueError, SettingsError, OSError):
             self._set_status("感知参数未保存，请检查范围和本地配置权限。")
             return False
@@ -687,6 +836,11 @@ class PerceptionController(QObject):
                 enabled=False if revoke_local else self.settings.enabled,
                 allow_remote=False if revoke_remote else self.settings.allow_remote,
             ))
+        if settings.allow_remote and (not self.settings.allow_remote
+                                      or settings.remote_origin != self.settings.remote_origin):
+            if not settings.remote_origin or settings.approved_service != self.remote_origin():
+                self._set_status("接收服务已变化，请核对地址并重新允许发送。")
+                return False
         try:
             self._settings_saver(settings)
         except Exception:
@@ -740,7 +894,7 @@ class PerceptionController(QObject):
     def comment_available(self) -> bool:
         """Cheap UI availability check; request-time privacy is checked separately."""
         return bool(
-            not self._closed and not self.paused and self.settings.enabled and self.settings.allow_remote
+            not self._closed and not self.paused and self.settings.enabled and self.remote_authorized
             and not self.busy and not self.chat.busy and not self._local_observation_pending
             and self._last_observation is not None and not self.preview.isNull()
             and self.pet_controller.pet.animation.state != AnimationState.DRAGGING
@@ -760,6 +914,9 @@ class PerceptionController(QObject):
         Automatic significance, deduplication and speech quotas do not apply to
         this explicit request. Their counters are preserved, not reset.
         """
+        if self.settings.allow_remote and not self.remote_authorized:
+            self._set_status("接收服务已变化或缺少有效授权，请核对地址并重新允许发送。")
+            return False
         if not self.comment_available:
             self._set_status("暂不能评论：需要启用并保存观察和远程发送、取得安全预览，并等待当前操作完成。")
             return False
@@ -804,6 +961,9 @@ class PerceptionController(QObject):
             return False
         app_id = f"{observation.info.process_name}:{observation.info.hwnd}"
         now_obs = self._clock()
+        if self.deduplicator.enter_scope(self._observation_identity(observation)):
+            self._last_decision_reason = ""
+        self.deduplicator.pending_reminder(now_obs)
         change = self.detector.evaluate(
             observation.image, app_id, window_title=observation.info.title, now=now_obs,
             allow_persistent_local=(self.source_kind == "screen" and
@@ -852,16 +1012,19 @@ class PerceptionController(QObject):
         self._last_observation = observation
         self.details_changed.emit(dict(self.details))
         self._set_preview(observation.image)
-        if not allow_analysis or not self.settings.allow_remote:
+        if not allow_analysis or not self.remote_authorized:
             self._set_status("本地观察完成；没有调用 API。")
             # Keep cumulative reference until remote becomes allowed; changing
             # consent resets it anyway. Local observations compare with a baseline.
-            if not self.settings.allow_remote and change.changed:
-                self.detector.accept(
-                    observation.image, app_id, window_title=observation.info.title, now=now_obs,
-                )
+            if not self.remote_authorized:
+                self.deduplicator.discard_reminder()
+                if change.changed:
+                    self.detector.accept(
+                        observation.image, app_id, window_title=observation.info.title, now=now_obs,
+                    )
             return True
         if self._is_app_quiet(observation.info.process_name):
+            self.deduplicator.discard_reminder()
             self._set_status("此应用在静音时段内，本次只做本地预览。")
             return True
         now = self._clock()
@@ -916,9 +1079,78 @@ class PerceptionController(QObject):
             self.adaptive_state_changed.emit(self.adaptive_snapshot())
         return True
 
+    def _observation_identity(self, observation):
+        info = observation.info
+        # Until there is a specific task ID, the authorized window and its
+        # stable document title distinguish tasks within the current session.
+        task = getattr(self.chat, "current_task_id", None) or normalize_window_title(info.title)
+        return self.deduplicator.identity(
+            self.source_kind, self.remote_origin(), getattr(self.chat, "current_conversation_id", None),
+            info.hwnd, info.pid, info.process_name.casefold(), task)
+
+    def _request_scope(self, observation, manual):
+        identity = self._observation_identity(observation)
+        self.deduplicator.enter_scope(identity)
+        now = self._clock()
+        if manual or self.source_kind != "screen":
+            self.deduplicator.discard_reminder()
+            return _RequestScope(identity, now, math.inf)
+        reminder = self.deduplicator.pending_reminder(now)
+        if reminder:
+            return _RequestScope(identity, now, reminder.expires_at, reminder.association)
+        return _RequestScope(identity, now, now + REMINDER_LIFETIME)
+
+    def _current_pause(self, observation):
+        if not is_input_pause(observation.info.idle_seconds):
+            return False
+        check = getattr(self.observer, "is_current_pause", self.observer.is_current)
+        return check(observation, self.settings)
+
+    def _has_new_evidence(self, event, reminder, change, now):
+        progress = event.progress
+        if progress in ("editing", "unchanged", "resolved"):
+            return False
+        if progress == "retry_failed":
+            return reminder is not None and (change is None or change.reason != "title_changed")
+        rows = getattr(change, "row_change", "")
+        if reminder is not None:
+            # Only an omitted field permits this fallback. An explicit
+            # unknown, even on a repeated block, is still inconclusive.
+            return not progress and event.kind == "error" and rows == "appended_repeat"
+        if progress in ("", "unknown"):
+            if event.kind == "error" and rows == "scroll":
+                return False  # A reworded summary may have changed the key.
+            # Expiry cannot turn an uninterrupted old episode into a first
+            # failure. No reminder is restored and no display TTL is spent.
+            if self._last_decision_reason in {"user_busy", "cooldown", "no_new_evidence", "resolved"}:
+                return not self.episodic_buffer.continues_event(event.event_key, event.kind, now)
+        return True
+
+    def _delivery_current(self, request_id, scope, conversation_id):
+        if (request_id != self._request_id or self._closed or self.paused
+                or not self.settings.enabled or not self.remote_authorized or not scope.current(self._clock())
+                or getattr(self.chat, "current_conversation_id", None) != conversation_id):
+            return False
+        return not self._comment_commit or self._commit_current(self._comment_commit)
+
+    def _commit_current(self, commit):
+        if (not commit.scope.current(self._clock())
+                or self._observation_identity(commit.observation) != commit.scope.identity
+                or getattr(self.chat, "current_conversation_id", None) != commit.conversation_id):
+            return False
+        if commit.manual:
+            return self._manual_context_allowed(commit.observation)
+        if self._is_app_quiet(commit.observation.info.process_name):
+            return False
+        if commit.require_pause:
+            return self._current_pause(commit.observation)
+        return self.observer.is_current(commit.observation, self.settings)
+
     def _start_analysis(self, observation, app_id, fingerprint, requested_comment=False, *, change=None):
-        if self.settings.remote_origin and self.settings.remote_origin != self.remote_origin():
-            self._set_status("接收服务已变化。请关闭并重新授权远程发送。")
+        if self._closed or self.paused or self.busy or not self.settings.enabled:
+            return False
+        if not self.remote_authorized:
+            self._set_status("接收服务已变化或缺少有效授权，请核对地址并重新允许发送。")
             return False
         other = getattr(self, "other_visual_controller", None)
         if other is not None and other.busy:
@@ -927,6 +1159,9 @@ class PerceptionController(QObject):
         try:
             api_settings = self._store.load_api_settings()
             api_settings.validate(require_model=True)
+            if service_identity(api_settings.base_url) != self.settings.approved_service:
+                self._set_status("接收服务已变化，本次未发送画面。")
+                return False
             key = self._store.get_api_key()
             if not key:
                 raise SettingsError("请先在 API 设置中保存密钥。")
@@ -940,6 +1175,7 @@ class PerceptionController(QObject):
             self._set_status("仅本地观察：" + message)
             return False
         self._request_id += 1
+        self._pending_scope = self._request_scope(observation, requested_comment)
         episodic_ctx = self.episodic_buffer.prompt_context(self._clock()) if self.source_kind == "screen" else ""
         worker = _AnalysisWorker(
             self._request_id, self._analyzer_factory(), observation, api_settings, key,
@@ -949,6 +1185,9 @@ class PerceptionController(QObject):
         )
         worker.signals.finished.connect(self._finished)
         self._worker = worker
+        owner = getattr(self.pet_controller, "pet", None)
+        self._visibility_revision = (getattr(owner, "visibility_revision", 0)
+                                     if getattr(owner, "isVisible", lambda: True)() else -1)
         self._pending = (observation, app_id, fingerprint, requested_comment, self._chat_revision,
                          getattr(self.chat, "current_conversation_id", None),
                          self._preview_wall_time or datetime.now(timezone.utc).isoformat())
@@ -966,6 +1205,7 @@ class PerceptionController(QObject):
             return
         pending = self._pending
         pending_change = self._pending_change
+        scope, self._pending_scope = self._pending_scope, None
         self._worker = None
         self._pending = None
         self._pending_change = None
@@ -973,9 +1213,17 @@ class PerceptionController(QObject):
         if not pending:
             return
         observation, app_id, fingerprint, requested_comment, chat_revision, conversation_id, observed_at = pending
-        if not self.settings.enabled or not self.settings.allow_remote:
+        if not self.settings.enabled or not self.remote_authorized:
+            self.deduplicator.discard_reminder()
+            return
+        scope = scope or self._request_scope(observation, requested_comment)
+        if (conversation_id != getattr(self.chat, "current_conversation_id", None)
+                or scope.identity != self._observation_identity(observation)):
+            self.deduplicator.discard_reminder()
+            self._set_status("窗口、会话或服务已变化，丢弃晚到结果。")
             return
         if not requested_comment and self._is_app_quiet(observation.info.process_name):
+            self.deduplicator.discard_reminder()
             self._set_status("此应用已静音，本次分析不再触发提醒。")
             return
         context_allowed = (self._manual_context_allowed(observation) if requested_comment
@@ -992,9 +1240,9 @@ class PerceptionController(QObject):
                     )
                     self.deduplicator.remember("frame:" + fingerprint, now_late)
                     if pending_change is not None and pending_change.dhash_usable:
-                        scope = f"{app_id.strip().casefold()}|{pending_change.normalized_title}"
+                        frame_scope = f"{app_id.strip().casefold()}|{pending_change.normalized_title}"
                         self.deduplicator.remember_frame(
-                            scope, pending_change.dhash_int, pending_change.mean_rgb, now_late,
+                            frame_scope, pending_change.dhash_int, pending_change.mean_rgb, now_late,
                         )
                 reason = "当前前台为鲸伴，跳过观察；晚到分析未触发动作。"
                 if error:
@@ -1017,16 +1265,31 @@ class PerceptionController(QObject):
             return
         self._clear_analysis_error()
         now = self._clock()
+        if not requested_comment and self.deduplicator.is_duplicate("frame:" + fingerprint, now):
+            self._set_status("画面已经处理，未发现新的进展。")
+            return
         self._last_successful_analysis_at = now
         self.detector.accept(
             observation.image, app_id, window_title=observation.info.title, now=now,
         )
         self.deduplicator.remember("frame:" + fingerprint, now)
         if pending_change is not None and pending_change.dhash_usable:
-            scope = f"{app_id.strip().casefold()}|{pending_change.normalized_title}"
+            frame_scope = f"{app_id.strip().casefold()}|{pending_change.normalized_title}"
             self.deduplicator.remember_frame(
-                scope, pending_change.dhash_int, pending_change.mean_rgb, now,
+                frame_scope, pending_change.dhash_int, pending_change.mean_rgb, now,
             )
+        # A different, newly analyzed event has its own freshness window.
+        if scope.association and scope.association != self.deduplicator.association(event.event_key, event.kind):
+            scope = replace(scope, expires_at=scope.started_at + REMINDER_LIFETIME, association="")
+        if not scope.current(now):
+            self.deduplicator.discard_reminder()
+            self._set_status("这次情境已过期，未触发提醒。")
+            return
+        automatic_screen = self.source_kind == "screen" and not requested_comment
+        reminder = (self.deduplicator.match_reminder(event.event_key, event.kind, now)
+                    if automatic_screen else None)
+        # Compare to the previous episode before recording this result.
+        no_progress = automatic_screen and not self._has_new_evidence(event, reminder, pending_change, now)
         if self.source_kind == "camera":
             cue_recorder = getattr(self, "_record_camera_context_cue", None)
             if callable(cue_recorder):
@@ -1058,12 +1321,15 @@ class PerceptionController(QObject):
             ))
             adaptive_ctx = AdaptiveContext(assessment, self._preference_for(app_cat, event.kind))
         if not requested_comment and self.deduplicator.is_duplicate("event:" + event.event_key, now):
+            self.deduplicator.discard_reminder()
             if self.source_kind == "screen":
                 self.adaptive_state_changed.emit(self.adaptive_snapshot())
             self._set_status("识别为重复事件，保持安静。")
             return
         dragging = self.pet_controller.pet.animation.state == AnimationState.DRAGGING
         recently_chatting = self._last_user_chat_at is not None and now - self._last_user_chat_at < 60
+        progress = event.progress if automatic_screen else ""
+        require_pause = reminder is not None or progress == "first_failure"
         if requested_comment:
             suggested = getattr(event, "suggested_action", None)
             if self.chat.busy or dragging or chat_revision != self._chat_revision:
@@ -1081,9 +1347,14 @@ class PerceptionController(QObject):
                 decision = Decision("propose", "manual_proposal")
             else:
                 decision = Decision("speak", "manual_comment")
+        elif no_progress:
+            decision = Decision("quiet", "resolved" if progress == "resolved" else "no_new_evidence")
+            self._last_replay = None
         else:
             decide_kwargs = {"context": adaptive_ctx} if adaptive_ctx is not None else {}
             busy = self.chat.busy or dragging or recently_chatting or chat_revision != self._chat_revision
+            if require_pause:
+                busy = busy or not self._current_pause(observation)
             if adaptive_ctx is not None and isinstance(self.agent, ProactiveAgent):
                 self._last_replay = DecisionReplay(deepcopy(self.agent), event, now, self.settings,
                                                    adaptive_ctx, busy, observation.info.idle_seconds)
@@ -1093,8 +1364,15 @@ class PerceptionController(QObject):
                 idle_seconds=observation.info.idle_seconds,
                 **decide_kwargs,
             )
+        if automatic_screen:
+            if (decision.reason in {"user_busy", "cooldown"} and event.kind not in {"none", "private", "sensitive"}
+                    and event.reply.strip() and event.confidence >= MIN_CONFIDENCE):
+                self.deduplicator.defer(event.event_key, event.kind, now)
+            elif decision.reason != "no_new_evidence":
+                self.deduplicator.discard_reminder()
         if self.source_kind == "screen":
-            self._last_decision_detail = None if requested_comment else getattr(self.agent, "last_decision_detail", None)
+            self._last_decision_detail = (None if requested_comment or no_progress
+                                          else getattr(self.agent, "last_decision_detail", None))
             self._last_decision_reason = decision.reason
         row = {"时间": datetime.now().astimezone().isoformat(timespec="seconds"),
                "来源": self.source_label, "情境": event.summary, "动作": decision.action, "原因": decision.reason,
@@ -1108,6 +1386,7 @@ class PerceptionController(QObject):
         if decision.action in ("speak", "propose"):
             if conversation_id and hasattr(self.chat, "record_screen_comment"):
                 record_kwargs = {"source_kind": "camera"} if self.source_kind == "camera" else {}
+                record_kwargs["delivery_current"] = lambda: self._delivery_current(request_id, scope, conversation_id)
                 if adaptive_ctx is not None:
                     record_kwargs["decision_trace"] = make_decision_trace(
                         decision, self._last_decision_detail, event, adaptive_ctx, pending_change, manual=requested_comment)
@@ -1123,13 +1402,11 @@ class PerceptionController(QObject):
                 except Exception:
                     reference = None
                 if reference:
-                    if self.source_kind == "screen":
-                        self._message_context_map[reference["message_id"]] = (app_cat, event.kind)
-                        while len(self._message_context_map) > 64:
-                            self._message_context_map.popitem(last=False)
                     self._saving_comment = reference["message_id"]
                     self._saving_comment_revision = self._chat_revision
-                    self._comment_commit = (decision, event.event_key, requested_comment, row, observation)
+                    self._comment_commit = _CommentCommit(
+                        decision, event.event_key, requested_comment, row, observation,
+                        conversation_id, app_cat, self._visibility_revision, scope, require_pause)
                     self.busy = True
                     saving = True
                     row["动作"] = "saving"
@@ -1137,10 +1414,13 @@ class PerceptionController(QObject):
                 else:
                     row.update({"动作": "quiet", "原因": "save_failed", "状态": "未能提交保存；未消耗发言次数"})
             else:
-                self.pet_controller.respond(event.reply, event.emotion)
-                if not requested_comment:
+                shown = (self._visibility_revision == getattr(self.pet_controller.pet, "visibility_revision", 0)
+                         and self.pet_controller.respond(event.reply, event.emotion) is True)
+                if shown and not requested_comment:
                     self.agent.record(decision, now)
                     self.deduplicator.remember("event:" + event.event_key, now)
+                if not shown:
+                    row.update({"动作": "quiet", "原因": "not_displayed", "状态": "未展示，未消耗发言次数"})
         elif decision.action == "motion":
             if callable(getattr(self.pet_controller, "apply_context_expression", None)):
                 self.pet_controller.play_motion(event.emotion, source=self.source_kind)
@@ -1151,14 +1431,11 @@ class PerceptionController(QObject):
             applied = bool(apply_expression and apply_expression(event.emotion, source=self.source_kind))
             if not applied:
                 row.update({"动作": "quiet", "原因": "auto_expression_disabled"})
-        if not requested_comment and decision.action not in ("speak", "propose"):
-            self.agent.record(decision, now)
-            self.deduplicator.remember("event:" + event.event_key, now)
         if getattr(event, "suggested_action", None) is not None:
             row["建议动作"] = event.suggested_action.title
         if event.reply:
             row["候选评论"] = event.reply
-        if decision.action in ("speak", "propose"):
+        if row["动作"] in ("speak", "propose"):
             row["鲸鱼娘"] = event.reply
         if self.source_kind == "screen":
             self._last_decision_reason = row["原因"]
@@ -1174,7 +1451,8 @@ class PerceptionController(QObject):
             "low_importance": "当前模式下内容重要度不足，本次只做动作",
             "low_adaptive_score": "综合可打扰评分未达动态阈值，本次仅作轻交互",
             "user_away": "摄像头检测到暂时离席，暂停打扰",
-            "user_busy": "正在聊天或拖动，暂不打扰", "user_idle": "长时间无操作，暂不打扰",
+            "user_busy": "用户正在操作，暂不打扰", "user_idle": "长时间无操作，暂不打扰",
+            "resolved": "问题已解决，已取消提醒", "no_new_evidence": "暂无同一任务的新失败证据，保持安静",
             "context_expression": "已按当前语境更新表情，不发表评论",
             "auto_expression_disabled": "自动表情已关闭，保留手动表情",
         }
@@ -1195,47 +1473,52 @@ class PerceptionController(QObject):
         self._publish_runtime()
 
     def _screen_comment_finished(self, reference, error):
-        if self._closed or not reference or reference.get("message_id") != self._saving_comment:
+        commit = self._comment_commit
+        if (self._closed or not commit or not isinstance(reference, dict)
+                or reference.get("message_id") != self._saving_comment
+                or reference.get("conversation_id") != commit.conversation_id
+                or reference.get("source_kind", self.source_kind) != self.source_kind):
             return
-        self._saving_comment = None
-        commit, self._comment_commit = self._comment_commit, None
+        # Consume the matching completion before taking any action that can
+        # synchronously emit another signal (the camera shares this channel).
+        self._saving_comment = self._comment_commit = None
         self.busy = False
-        row = commit[3] if commit else None
-        # Disk persistence is asynchronous too. The original window/device
-        # must still be current when delivery happens, not merely when the
-        # model finished. Manual preview comments retain their own-window rule.
-        context_current = bool(commit and (
-            self._manual_context_allowed(commit[4]) if commit[2]
-            else self.observer.is_current(commit[4], self.settings)
-        ))
+        row = commit.row
+        mid = reference["message_id"]
+        if not error and self.source_kind == "screen":
+            self._message_context_map[mid] = (commit.app_category, row["分类"])
+            while len(self._message_context_map) > 64:
+                self._message_context_map.popitem(last=False)
+        owner = self.pet_controller.pet
+        shown = (
+            not error and not reference.get("delivery_cancelled") and not self.paused
+            and self.settings.enabled and self.remote_authorized and self._commit_current(commit)
+            and not self.chat.busy and self._saving_comment_revision == self._chat_revision
+            and getattr(owner, "visibility_revision", 0) == commit.visibility_revision
+            and owner.animation.state != AnimationState.DRAGGING
+            and self.pet_controller.respond(reference["content"], reference["emotion"],
+                                            conversation_link=reference) is True
+        )
         if error:
-            if row is not None:
-                row.update({"动作": "quiet", "原因": "save_failed", "状态": "保存失败，未消耗发言次数"})
+            row.update({"动作": "quiet", "原因": "save_failed", "状态": "保存失败，未消耗发言次数"})
             self._set_status("屏幕评论未保存，未显示气泡；发言次数与冷却未消耗：" + error)
-        elif (not self.paused and self.settings.enabled and self.settings.allow_remote and not self.chat.busy
-              and self._saving_comment_revision == self._chat_revision
-              and self.pet_controller.pet.animation.state != AnimationState.DRAGGING
-              and context_current and (commit[2] or not self._is_app_quiet(commit[4].info.process_name))):
-            self.pet_controller.respond(reference["content"], reference["emotion"], conversation_link=reference)
-            if commit and not commit[2]:
-                self.agent.record(commit[0], self._clock())
-            is_proposal = bool(commit and commit[0].action == "propose")
-            if row is not None:
-                row.update({
-                    "动作": "propose" if is_proposal else "speak",
-                    "状态": "已保存并展示提案" if is_proposal else "已保存并显示",
-                })
+        elif shown:
+            if not commit.manual:
+                now = self._clock()
+                self.agent.record(commit.decision, now)
+                self.deduplicator.remember("event:" + commit.event_key, now)
+            is_proposal = commit.decision.action == "propose"
+            row.update({"动作": commit.decision.action, "鲸鱼娘": reference["content"],
+                        "状态": "已保存并展示提案" if is_proposal else "已保存并显示"})
             self._set_status(
                 "提案已保存。点击气泡查看方案，在聊天卡片中确认范围后继续。"
                 if is_proposal else "评论已保存到对应对话；点击气泡可以围绕这次屏幕情境继续聊天。"
             )
+            self._record_visual_signal(mid, "displayed", commit.conversation_id)
         else:
-            if row is not None:
-                row.update({"动作": "quiet", "原因": "saved_only", "状态": "已保存；当前操作优先，未弹气泡或消耗次数"})
-            self._set_status("评论已保存在关联会话；当前操作优先，暂不弹出气泡。")
-        if not error and commit and not commit[2]:
-            self.deduplicator.remember("event:" + commit[1], self._clock())
-        if self.source_kind == "screen" and row:
+            row.update({"动作": "quiet", "原因": "saved_only", "状态": "已保存，未弹气泡或消耗次数"})
+            self._set_status("评论已保存在关联会话，未展示气泡。")
+        if self.source_kind == "screen":
             self._last_decision_reason = row["原因"]
             self.adaptive_state_changed.emit(self.adaptive_snapshot())
         self.history_changed.emit([dict(item) for item in self.history])

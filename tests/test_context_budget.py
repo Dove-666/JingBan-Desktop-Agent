@@ -207,8 +207,26 @@ class ContextBudgetTests(unittest.TestCase):
                                                recent_messages=[])
 
     def test_oversized_system_role_raises_instead_of_weakening_role(self):
+        # Include the 12-token message framing. Keep the original 900-byte
+        # prompt and give it a manual budget exactly one token too small.
+        prompt = "x" * 900
+        budget = replace(ContextBudget(), system_tokens=estimate_tokens(prompt) + 12 - 1)
         with self.assertRaisesRegex(ContextBudgetError, "系统提示词"):
-            ContextAssembler().assemble(system_prompt="x" * 900, user_text="current", recent_messages=[])
+            ContextAssembler(budget).assemble(system_prompt=prompt, user_text="current", recent_messages=[])
+
+    def test_default_system_role_is_preserved_through_the_exact_limit(self):
+        budget = ContextBudget()
+        self.assertEqual(budget.mode, "manual")
+        self.assertEqual(budget.system_tokens, 1536)
+        for size, expected_cost in ((900, 1003), (1385, 1536)):
+            prompt = "x" * size
+            self.assertEqual(estimate_tokens(prompt) + 12, expected_cost)
+            result = ContextAssembler().assemble(system_prompt=prompt, user_text="current", recent_messages=[])
+            self.assertEqual(result.messages[0], {"role": "system", "content": prompt})
+        over = "x" * 1386
+        self.assertEqual(estimate_tokens(over) + 12, budget.system_tokens + 1)
+        with self.assertRaisesRegex(ContextBudgetError, "系统提示词"):
+            ContextAssembler().assemble(system_prompt=over, user_text="current", recent_messages=[])
 
     def test_unicode_and_optional_sections_never_exceed_estimated_global_budget(self):
         for total in (512, 768, 1024, 2048):

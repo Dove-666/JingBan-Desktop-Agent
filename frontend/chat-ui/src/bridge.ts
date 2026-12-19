@@ -42,6 +42,7 @@ export type ScreenEvent = {
   event_type?: string;
   context_summary?: string;
   proposal?: ProactiveProposal;
+  reminder_feedback?: 'mute_similar' | 'dismiss';
   decision_trace?: DecisionTrace;
 };
 
@@ -383,6 +384,9 @@ function normalizeChatState(value: Partial<ChatState>): ChatState {
       event_type: typeof rawEvent.event_type === 'string' ? rawEvent.event_type : undefined,
       context_summary: typeof rawEvent.context_summary === 'string' ? rawEvent.context_summary : undefined,
       proposal: normalizeProactiveProposal(rawEvent.proposal, rawEvent.source_kind),
+      reminder_feedback: rawEvent.source_kind === 'screen' && !rawEvent.proposal &&
+        (rawEvent.reminder_feedback === 'mute_similar' || rawEvent.reminder_feedback === 'dismiss')
+        ? rawEvent.reminder_feedback as ScreenEvent['reminder_feedback'] : undefined,
       decision_trace: rawEvent.source_kind === 'camera' ? undefined : normalizeDecision(rawEvent.decision_trace),
     } : message.screen_event;
     return { ...message,

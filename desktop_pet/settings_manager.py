@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QSettings, QStandardPaths
+from PySide6.QtCore import QObject, QSettings, QStandardPaths, Signal
 
 
 class SettingsError(ValueError):
@@ -224,8 +224,10 @@ class CredentialStore:
         self._status = "API Key 已从系统凭据管理器删除。"
 
 
-class SettingsManager:
+class SettingsManager(QObject):
     """Persist ordinary preferences separately from the API credential."""
+
+    api_service_changed = Signal()
 
     def __init__(
         self,
@@ -234,6 +236,7 @@ class SettingsManager:
         *,
         profile_dir: Path | None = None,
     ) -> None:
+        super().__init__()
         if settings is not None and profile_dir is not None:
             raise SettingsError("独立配置目录不能与现有设置实例同时指定。")
         self.profile_dir = None
@@ -276,6 +279,10 @@ class SettingsManager:
 
     def load_api_settings(self) -> ApiSettings:
         return read_api_settings(self._settings)
+
+    def api_origin(self) -> str:
+        from .perception.settings import service_identity
+        return service_identity(self._settings.value("api/base_url", ApiSettings().base_url))
 
     def has_unmigrated_reasoning(self):
         return (not self._settings.contains("api/reasoning_profile") and
@@ -366,6 +373,7 @@ class SettingsManager:
         fields = tuple(self._public_strings(settings))
         if any(key and any(key in field for field in fields) for key in known_keys):
             raise SettingsError("Base URL 和模型名称不能包含 API Key，请只在 API Key 输入框中填写密钥。")
+        previous_origin = self.api_origin()
         self._settings.setValue("api/base_url", settings.base_url)
         self._settings.setValue("api/model", settings.model.strip())
         self._settings.setValue("api/timeout_seconds", float(settings.timeout_seconds))
@@ -379,7 +387,12 @@ class SettingsManager:
             "budget_tokens": settings.reasoning_budget_tokens}, ensure_ascii=False))
         if settings.reasoning_metadata is not None:
             self._settings.setValue("model_reasoning_metadata/" + identity, json.dumps(settings.reasoning_metadata, ensure_ascii=False))
-        self._sync()
+        try:
+            self._sync()
+        finally:
+            # QSettings may already expose a new destination even if disk sync failed.
+            if previous_origin != self.api_origin():
+                self.api_service_changed.emit()
 
     def load_reasoning_preferences(self, base_url, model):
         """Read the explicitly saved choice for this provider/model only."""
@@ -667,13 +680,7 @@ class SettingsManager:
             return replace(defaults, enabled=False, allow_remote=False)
 
     def save_perception_settings(self, settings) -> None:
-        from dataclasses import fields
-        settings.validate()
-        self._reject_public_api_keys(settings)
-        for field in fields(settings):
-            value = getattr(settings, field.name)
-            self._settings.setValue("perception/" + field.name, list(value) if isinstance(value, tuple) else value)
-        self._sync()
+        self._save_visual_settings("perception", settings)
 
     def load_camera_settings(self):
         from dataclasses import fields
@@ -703,12 +710,22 @@ class SettingsManager:
             return defaults
 
     def save_camera_settings(self, settings) -> None:
+        self._save_visual_settings("camera", settings)
+
+    def _save_visual_settings(self, prefix, settings):
         from dataclasses import fields
         settings.validate()
+        previously_allowed = self._settings.value(prefix + "/allow_remote", False)
+        if (settings.allow_remote and not settings.remote_origin and self._settings.contains("api/base_url")
+                and str(previously_allowed).lower() == "false"):
+            # Only a new grant binds the current destination. Saving other parameters
+            # on a legacy unbound profile must never silently approve a new service.
+            settings = replace(settings, remote_origin=self.api_origin())
+            settings.validate()
         self._reject_public_api_keys(settings)
         for field in fields(settings):
             value = getattr(settings, field.name)
-            self._settings.setValue("camera/" + field.name, list(value) if isinstance(value, tuple) else value)
+            self._settings.setValue(prefix + "/" + field.name, list(value) if isinstance(value, tuple) else value)
         self._sync()
 
     def load_context_budget(self):

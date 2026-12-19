@@ -130,6 +130,7 @@ class PetWindow(QWidget):
         self.setAccessibleName(APP_NAME)
         self.setAccessibleDescription("单击身体打开聊天；单击耳朵或尾巴互动。拖动可移动位置，右键打开菜单。")
 
+        self.visibility_revision = 0
         self.bubble = SpeechBubble(self)
         screen = QGuiApplication.primaryScreen()
         self._fit_to_screen(screen)
@@ -363,6 +364,7 @@ class PetWindow(QWidget):
         self.bubble.reposition()
 
     def hideEvent(self, event) -> None:
+        self.visibility_revision += 1
         self.bubble.dismiss()
         super().hideEvent(event)
 

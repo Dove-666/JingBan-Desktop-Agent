@@ -1,7 +1,9 @@
 """Non-secret screen defaults and independent, initially disabled camera preferences."""
 
 from dataclasses import dataclass
+import hashlib
 import math
+from urllib.parse import urlsplit
 
 
 DEFAULT_PRIVACY_KEYWORDS = (
@@ -14,6 +16,37 @@ DEFAULT_EXCLUDED_APPS = (
     "lastpass.exe", "authy desktop.exe", "credentialuibroker.exe",
 )
 COMMENTARY_MODES = frozenset({"quiet", "companion"})
+
+
+def service_origin(address: str) -> str:
+    """The destination shown at consent time. Never include URL paths or credentials."""
+    try:
+        parts = urlsplit(address)
+        host = parts.hostname
+        if (not host or parts.scheme not in {"http", "https"} or parts.username is not None
+                or parts.password is not None or parts.query or parts.fragment
+                or any(ch.isspace() or ord(ch) < 32 for ch in address) or "\\" in address):
+            return ""
+        if ":" in host:
+            host = f"[{host}]"
+        port = parts.port
+        if port == 0:
+            return ""
+        default = 443 if parts.scheme == "https" else 80
+        return f"{parts.scheme}://{host}" + (f":{port}" if port and port != default else "")
+    except (TypeError, ValueError, AttributeError):
+        return ""
+
+
+def service_identity(address: str) -> str:
+    """Distinguish gateways sharing one host without copying a private path."""
+    origin = service_origin(address)
+    if not origin:
+        return ""
+    path = urlsplit(address).path.rstrip("/")
+    if path == "/v1":
+        return origin
+    return origin + "/…#" + hashlib.blake2s(path.encode("utf-8"), digest_size=12).hexdigest()
 
 
 @dataclass(frozen=True)
@@ -31,6 +64,15 @@ class PerceptionSettings:
     excluded_apps: tuple[str, ...] = DEFAULT_EXCLUDED_APPS
     selected_window_only: bool = False
     remote_origin: str = ""
+
+    @property
+    def approved_service(self) -> str:
+        # Older profiles included explicit :443/:80 even for a standard
+        # endpoint. Normalize bare origins only, never strip a path binding.
+        origin = service_origin(self.remote_origin)
+        if origin and not urlsplit(self.remote_origin).path:
+            return origin
+        return self.remote_origin
 
     def validate(self) -> None:
         if not isinstance(self.remote_origin, str) or len(self.remote_origin) > 320:

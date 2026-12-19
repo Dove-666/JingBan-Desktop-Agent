@@ -112,7 +112,8 @@ class CameraPanel(QWidget):
         self.remote_checkbox.setToolTip("只适用于摄像头，独立于屏幕感知。关闭后立即停止远程分析。")
         self.remote_checkbox.toggled.connect(self._remote_toggled)
         layout.addWidget(self.remote_checkbox)
-        layout.addWidget(_label("此许可与屏幕感知独立。关闭后立即停止发送。"))
+        self.consent_hint = _label("")
+        layout.addWidget(self.consent_hint)
 
         interaction = QFormLayout()
         self.commentary_mode_combo = QComboBox()
@@ -193,6 +194,9 @@ class CameraPanel(QWidget):
             ("paused_changed", self._paused_changed),
         ):
             getattr(controller, signal).connect(callback)
+        service_signal = getattr(controller, "service_changed", None)
+        if service_signal is not None:
+            service_signal.connect(self._service_changed)
         self._refresh_devices()
         self._load_settings(controller.settings)
         self._preview_changed(getattr(controller, "preview", QImage()))
@@ -213,7 +217,8 @@ class CameraPanel(QWidget):
         self.feedback_label.setVisible(bool(text))
 
     def _load_settings(self, settings):
-        for widget, checked in ((self.enabled_button, settings.enabled), (self.remote_checkbox, settings.allow_remote)):
+        allowed = getattr(self.controller, "remote_authorized", settings.allow_remote)
+        for widget, checked in ((self.enabled_button, settings.enabled), (self.remote_checkbox, allowed)):
             widget.blockSignals(True)
             widget.setChecked(bool(checked))
             widget.blockSignals(False)
@@ -253,16 +258,29 @@ class CameraPanel(QWidget):
             self._feedback(getattr(self.controller, "status", "") or ("未能开启摄像头，请检查设备和系统权限。" if enabled else "摄像头已关闭，但设置未能保存。"))
         self._refresh_controls()
 
+    def _service_changed(self):
+        self.remote_checkbox.blockSignals(True)
+        self.remote_checkbox.setChecked(self.controller.remote_authorized)
+        self.remote_checkbox.blockSignals(False)
+        self._refresh_controls()
+
     def _remote_toggled(self, allowed):
         if allowed:
+            get_origin = getattr(self.controller, "remote_origin", None)
+            origin = get_origin() if callable(get_origin) else ""
+            if callable(get_origin) and not origin:
+                self._service_changed()
+                self._feedback("请先在 API 设置中填写接收服务地址。")
+                return
             answer = QMessageBox.warning(
                 self, "允许发送摄像头画面？",
-                "摄像头画面可能包含你本人、其他人及周围环境。开启后，画面会发送给已配置 API 进行识别与评论。\n\n"
+                f"接收服务  {origin or 'API 设置中的服务商'}\n"
+                "摄像头画面可能包含你本人、其他人及周围环境。开启后，画面和设备名会发送给该服务。\n\n"
                 "这项许可仅适用于摄像头，不沿用屏幕感知的许可。是否允许？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No,
             )
-            if answer != QMessageBox.StandardButton.Yes:
+            if answer != QMessageBox.StandardButton.Yes or (callable(get_origin) and origin != get_origin()):
                 self.remote_checkbox.blockSignals(True)
                 self.remote_checkbox.setChecked(False)
                 self.remote_checkbox.blockSignals(False)
@@ -276,7 +294,8 @@ class CameraPanel(QWidget):
         finally:
             self._permission_changing = False
         self.remote_checkbox.blockSignals(True)
-        self.remote_checkbox.setChecked(bool(self.controller.settings.allow_remote) if allowed else False)
+        self.remote_checkbox.setChecked(bool(getattr(self.controller, "remote_authorized",
+                                                     self.controller.settings.allow_remote)) if allowed else False)
         self.remote_checkbox.blockSignals(False)
         if not accepted:
             self._feedback(getattr(self.controller, "status", "") or "摄像头远程发送权限未能保存。")
@@ -332,8 +351,13 @@ class CameraPanel(QWidget):
         self.retry_button.setToolTip("重新识别最近一次本地画面，不改变任何授权。" if self.retry_button.isEnabled() else
                                      "请先开启摄像头、允许远程发送，并等待可用预览及当前请求结束。")
         self.observe_button.setEnabled(enabled and not paused and not busy)
-        self.pause_button.setEnabled(enabled)
-        self.pause_button.setText("恢复识别" if paused else "暂停识别")
+        presenting = bool(getattr(self.controller, "presenting", False))
+        self.pause_button.setEnabled(enabled and not presenting)
+        self.pause_button.setText("演示中" if presenting else "恢复识别" if paused else "暂停识别")
+        origin = getattr(self.controller, "remote_origin", lambda: "")()
+        grant = "已授权" if self.remote_checkbox.isChecked() else "未授权，不发送画面"
+        self.consent_hint.setText("仅限所选摄像头。此许可与屏幕感知独立，关闭后立即停止发送。\n"
+                                  f"接收服务为 {origin or '尚未配置'}（{grant}）。")
         mode = ("摄像头已关闭 · 不采集画面" if not enabled else
                 "摄像头已暂停 · 不采集画面" if paused else
                 "摄像头已开启 · 正在采集" if self._runtime_info.get("cameraActive") else

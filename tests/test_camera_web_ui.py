@@ -25,7 +25,7 @@ class CameraWebUiTests(unittest.TestCase):
         self.opened = []
         self.camera.settings_requested.connect(lambda: self.opened.append("camera"))
         self.chat.camera_controller = self.camera
-        self.panel = make_panel(self.chat)
+        self.panel = make_panel(self.chat, settings_opener=lambda: self.opened.append("settings"))
 
     def tearDown(self):
         self.panel.hide()
@@ -55,6 +55,7 @@ class CameraWebUiTests(unittest.TestCase):
         self.assertIn("摄像头情境", header)
         self.assertIn("合成设备", header)
         self.assertNotIn("屏幕情境", header)
+        self.assertFalse(eval_js(self.panel, "Boolean(document.querySelector('[data-testid=screen-less-often]'))"))
 
     def test_legacy_screen_event_source_kind_camera_is_preserved_through_bridge(self):
         self.publish_event("proactive_screen", "camera")
@@ -71,21 +72,24 @@ class CameraWebUiTests(unittest.TestCase):
         wait_js(self.panel, "Boolean(document.querySelector('.event-details'))")
         self.assertNotIn("摄像头情境", eval_js(self.panel, "document.querySelector('.event-app').textContent"))
 
-    def test_camera_tools_entry_only_emits_settings_requested(self):
-        click_dom(self.panel, "[data-testid=tools-button]")
-        wait_js(self.panel, "[...document.querySelectorAll('.tools-popover button')].some(button=>button.textContent==='摄像头识别')")
-        eval_js(self.panel, "[...document.querySelectorAll('.tools-popover button')].find(button=>button.textContent==='摄像头识别').click()")
-        wait_until(lambda: self.opened == ["camera"])
+    def test_sidebar_and_legacy_camera_entry_only_request_settings(self):
+        # Camera consent lives in native settings. The embedded chat has a
+        # single Settings entry and still supports the original bridge action.
+        click_dom(self.panel, ".sidebar-setting:not([data-testid])")
+        wait_until(lambda: self.opened == ["settings"])
+        self.assertTrue(self.panel.web_state()["canCamera"])
+        self.assertTrue(json.loads(self.panel.bridge.dispatch("cameraSettings", "{}"))["ok"])
+        self.assertEqual(self.opened, ["settings", "camera"])
         self.assertEqual(self.chat.sent, [])
         self.assertFalse(self.chat.busy)
 
     def test_camera_capability_absent_hides_entry(self):
         self.chat.camera_controller = None
         self.panel._queue_web_state()
-        click_dom(self.panel, "[data-testid=tools-button]")
-        wait_js(self.panel, "Boolean(document.querySelector('.tools-popover'))")
-        self.assertNotIn("摄像头识别", eval_js(self.panel, "document.querySelector('.tools-popover').textContent"))
+        self.assertFalse(self.panel.web_state()["canCamera"])
+        self.assertNotIn("摄像头识别", eval_js(self.panel, "document.body.innerText"))
         self.assertFalse(json.loads(self.panel.bridge.dispatch("cameraSettings", "{}"))["ok"])
+        self.assertFalse(self.opened)
 
 
 if __name__ == "__main__":

@@ -144,7 +144,10 @@ def main(argv=None):
     before=registration();assert not before,'This AppId is already installed; no test installation performed.'
     boundary=Path(r'E:\鲸伴 发行独立验收').resolve();boundary.mkdir(exist_ok=True)
     work=Path(tempfile.mkdtemp(prefix='安装与卸载 ',dir=boundary)).resolve()
-    installation=work/'程序 中文 空格';profile=work/'独立用户资料';profile.mkdir()
+    # A shorter test root hid a MoveFile failure under the default per-user path.
+    # Keep the full AppData suffix and exercise non-ASCII names and spaces.
+    installation=work/'AppData/Local/Programs/鲸伴 程序 中文 空格'
+    profile=work/'独立用户资料';profile.mkdir()
     assert work.is_relative_to(boundary) and not installation.exists()
     report={'installer':str(installer),'installer_sha256':sha(installer),'source_payload':str(payload),
         'installation':str(installation),'profile':str(profile),'preexisting_app_registration':before,
@@ -199,6 +202,10 @@ def main(argv=None):
         assert startup_digest()==startup_before,'The installer changed the user startup entry'
         report['checks']['preexisting_shortcuts_and_startup_unchanged_by_install']=True
         manifest=json.loads((payload/'PACKAGE-MANIFEST.json').read_text(encoding='utf-8'))
+        def path_units(path):
+            return len(str(path).encode('utf-16-le')) // 2
+        longest=max((installation/row['path'] for row in manifest['files']), key=path_units)
+        report['checks']['longest_installed_path_utf16']=path_units(longest)
         for row in manifest['files']:
             path=installation/row['path']
             assert path.is_file() and path.stat().st_size==row['bytes'] and sha(path)==row['sha256'],row['path']
@@ -248,6 +255,8 @@ def main(argv=None):
         assert result.returncode==0
         wait(lambda:not exe.exists(),seconds=30,description='uninstaller removes executable')
         wait(lambda:not registration(),seconds=15,description='uninstall registration removed')
+        wait(lambda:not longest.exists(),seconds=30,description='longest payload path removed')
+        report['checks']['longest_installed_path_removed']=True
         assert all((profile/name).is_file() and sha(profile/name)==digest for name,digest in before_data.items())
         report['checks']['uninstall_exit_0_and_executable_removed']=True
         report['checks']['user_profile_retained_unchanged']=True

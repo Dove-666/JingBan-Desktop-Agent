@@ -19,6 +19,7 @@ from .settings import COMMENTARY_MODES
 
 KINDS = frozenset({"none", "achievement", "error", "interesting", "work", "media", "other"})
 PROPOSAL_KINDS = frozenset({"error", "work"})
+PROGRESS_STATES = frozenset({"first_failure", "editing", "retry_failed", "unchanged", "resolved", "unknown"})
 PROPOSAL_INTENTS = frozenset({
     "diagnose_error", "fix_issue", "inspect_logs", "organize_files",
     "summarize_document", "automate_task", "research_topic", "assist_work",
@@ -48,11 +49,14 @@ CONTEXT_PROMPT = (
     "不执行代码、不操作电脑，不索取密码、不读出密钥、个人身份或支付信息。"
     "仅输出JSON: {\"kind\":\"none\",\"summary\":\"简短情境\",\"reply\":\"可选的中文反馈\","
     "\"emotion\":\"neutral\",\"importance\":0.0,\"confidence\":0.0,\"event_key\":\"稳定的简短事件名\",\"express\":false,"
-    "\"suggested_action\":null}。"
+    "\"suggested_action\":null,\"progress\":\"unknown\"}。"
     "kind只允许none/achievement/error/interesting/work/media/other。分数均0到1，回复最多120字。"
     "summary是供调试面板使用的客观描述，reply是鲸鱼娘对用户说的一句自然中文，两者不要混用。"
     "importance如实衡量事情的重要性，confidence衡量画面判断的可靠程度，不为获得发言机会虚构高分。"
     "相同内容的event_key保持一致，不加入当前时间；同一视频、同一主题的小幅帧变化使用同一个event_key。"
+    "对报错用progress标记可见进展。首次失败用first_failure，正在修改用editing，原输出仍在用unchanged，"
+    "只有看到新一轮运行仍失败的证据才用retry_failed，已解决用resolved，不确定或不适用用unknown。"
+    "停留时间、窗口标题改变、滚动和光标移动均不能证明重试。读旧输出、编辑中或已解决时不要追问旧错误。"
     "无法辨清、纯黑、遮挡、敏感信息或没有可评论内容时，kind=none且reply为空。"
     + EMOTION_CONTEXT_PROMPT + VISUAL_EXPRESSION_PROMPT + PROPOSAL_CONTEXT_PROMPT
 )
@@ -126,6 +130,7 @@ class ContextEvent:
     express: bool = False
     valid: bool = True
     suggested_action: SuggestedAction | None = None
+    progress: str = ""  # Older visual services may omit the field entirely.
 
 
 def _clean_single_line(value: str, api_key: str, limit: int) -> str:
@@ -199,15 +204,18 @@ def parse_context(raw: str, api_key: str = "") -> ContextEvent:
         normalized = re.sub(r"\s+", "", semantic.casefold())[:256]
         key = hashlib.sha256((kind + ":" + normalized).encode("utf-8")).hexdigest()
         suggested = parse_suggested_action(value.get("suggested_action"), kind=kind, api_key=api_key)
+        progress = value.get("progress", "")
+        if "progress" in value and (not isinstance(progress, str) or progress not in PROGRESS_STATES):
+            progress = "unknown"
         return ContextEvent(kind, summary, reply, emotion, float(scores[0]), float(scores[1]), key, express,
-                            suggested_action=suggested)
+                            suggested_action=suggested, progress=progress)
     except (ValueError, TypeError, RecursionError, OverflowError):
         return ContextEvent(valid=False)
 
 
 class ContextAnalyzer:
     def __init__(self, api_client: ApiClient | None = None):
-        self.client = api_client if api_client is not None else ApiClient()
+        self.client = api_client if api_client is not None else ApiClient(follow_redirects=False)
 
     def analyze(self, observation: Observation, settings, api_key: str,
                 *, commentary_mode: str = "companion", requested_comment: bool = False,

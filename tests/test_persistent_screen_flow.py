@@ -192,7 +192,7 @@ class PersistentScreenFlowTests(unittest.TestCase):
             self.assertEqual(restarted.chat.messages[0]["source"], "proactive_screen")
             self.assertEqual(len(restarted.chat.messages), 1)
 
-    def test_delayed_screen_analysis_keeps_explicit_original_conversation(self):
+    def test_delayed_screen_analysis_is_cancelled_before_writing_after_switch(self):
         with MockApiServer() as server:
             self.configure(server)
             original_id = self.session.chat.current_conversation_id
@@ -202,15 +202,14 @@ class PersistentScreenFlowTests(unittest.TestCase):
             replacement = self.session.chat.new_conversation()
             spin_until(lambda: not self.session.perception.busy)
             saved = self.session.chat.store.load_messages(original_id)
-            self.assertEqual(len(saved), 1)
-            self.assertEqual(saved[0]["source"], "proactive_screen")
+            self.assertEqual(saved, [])
             self.assertEqual(self.session.chat.current_conversation_id, replacement)
             self.assertEqual(self.session.chat.messages, [])
             self.assertEqual(self.session.chat.store.load_messages(replacement), [])
             bubble = self.session.pet.bubble
-            QTest.mouseClick(bubble, Qt.MouseButton.LeftButton, pos=bubble.rect().center())
-            spin_until(lambda: not self.session.chat.history_loading)
-            self.assertEqual(self.session.chat.current_conversation_id, original_id)
+            self.assertFalse(bubble.isVisible())
+            self.assertFalse(self.session.perception.agent._speeches)
+            self.assertEqual(self.session.chat.current_conversation_id, replacement)
 
     def test_quiet_observation_is_not_chat_message_or_long_term_memory(self):
         with MockApiServer() as server:

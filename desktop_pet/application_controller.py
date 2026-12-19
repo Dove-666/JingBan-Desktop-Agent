@@ -70,7 +70,10 @@ class ApplicationController(QObject):
         self._shutting_down = False
         self.shutdown_errors = []
         self._pending_proposal_action = None
-        self.chat.history_busy_changed.connect(self._flush_pending_proposal_action)
+        self.perception.presentation_changed.connect(self._presentation_changed)
+        self.perception.paused_changed.connect(self._pause_proposals)
+        self.perception.service_changed.connect(self._cancel_pending_proposal)
+        self.perception.settings_changed.connect(self._cancel_pending_proposal)
         self.pet.debug_requested.connect(self.open_settings)
         self.pet.chat_requested.connect(self.open_chat_window)
         self.pet.xiangqi_requested.connect(self.open_xiangqi_window)
@@ -138,8 +141,19 @@ class ApplicationController(QObject):
             self.pet_controller.apply_context_expression(emotion, source="chat")
 
     def _show_chat_reply(self, text: str, emotion: str, conversation_link) -> None:
-        if not self._shutting_down:
+        if not self._shutting_down and not self.perception.presenting:
             self.pet_controller.respond(text, emotion, conversation_link=conversation_link)
+
+    def _cancel_pending_proposal(self):
+        self._pending_proposal_action = None
+
+    def _pause_proposals(self, paused):
+        if paused:
+            self._cancel_pending_proposal()
+
+    def _presentation_changed(self, presenting):
+        if presenting:
+            self.pet.bubble.dismiss()
 
     def _dismiss_invalidated_speech(self, conversation_id: str) -> None:
         link = self.pet.bubble._conversation_link
@@ -242,7 +256,7 @@ class ApplicationController(QObject):
         self.gomoku_window.present()
 
     def _show_game_reply(self, text, emotion):
-        if (self._shutting_down or not self.pet.isVisible() or self.chat.busy
+        if (self._shutting_down or self.perception.presenting or not self.pet.isVisible() or self.chat.busy
                 or not isinstance(text, str) or not text.strip()):
             return
         self.pet_controller.apply_context_expression(emotion, source="game")
@@ -276,8 +290,9 @@ class ApplicationController(QObject):
     def handle_proactive_proposal(self, conversation_id: str, message_id: str, choice: str) -> None:
         if self._shutting_down or choice not in {"agent", "explain", "dismiss", "snooze_app", "less_often"}:
             return
+        self._pending_proposal_action = None
         if choice == "agent":
-            self._pending_proposal_action = None
+            self._handle_bubble_feedback(conversation_id, message_id, "bubble_click")
             self.open_linked_conversation(conversation_id, message_id)
             return
         if choice in {"dismiss", "snooze_app", "less_often"}:
@@ -285,27 +300,29 @@ class ApplicationController(QObject):
             return
         self.open_chat_window()
         if conversation_id == self.chat.current_conversation_id and not self.chat.history_loading:
-            self._pending_proposal_action = None
             self.chat.respond_to_proactive_proposal(conversation_id, message_id, choice)
             return
-        self._pending_proposal_action = (conversation_id, message_id, choice)
-        if not self.chat.open_conversation(conversation_id, focus_message_id=message_id):
-            self._pending_proposal_action = None
+        # The busy flag also clears on failed reads and abandoned navigation.
+        # Bind the choice to this successful load only, never a future reopen.
+        action = self._pending_proposal_action = object()
 
-    def _flush_pending_proposal_action(self, loading: bool) -> None:
-        if loading or self._shutting_down or self._pending_proposal_action is None:
-            return
-        conversation_id, message_id, choice = self._pending_proposal_action
-        self._pending_proposal_action = None
-        if conversation_id == self.chat.current_conversation_id:
+        def loaded():
+            if self._shutting_down or self._pending_proposal_action is not action:
+                return
+            self._pending_proposal_action = None
             self.chat.respond_to_proactive_proposal(conversation_id, message_id, choice)
 
-    def _handle_bubble_feedback(self, _conversation_id: str, message_id: str, outcome: str) -> None:
+        if not self.chat.open_conversation(conversation_id, focus_message_id=message_id, on_loaded=loaded):
+            self._pending_proposal_action = None
+
+    def _handle_bubble_feedback(self, conversation_id: str, message_id: str, outcome: str) -> None:
         if self._shutting_down:
             return
-        recorder = getattr(self.perception, "record_user_feedback", None)
+        link = getattr(self.pet.bubble, "_conversation_link", None) or {}
+        source = self.camera if link.get("source_kind") == "camera" else self.perception
+        recorder = getattr(source, "record_user_feedback", None)
         if callable(recorder):
-            recorder(message_id, outcome)
+            recorder(message_id, outcome, conversation_id=conversation_id)
 
     def open_memory_window(self):
         if self._shutting_down:

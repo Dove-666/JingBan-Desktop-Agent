@@ -245,6 +245,26 @@ function MessageImageAttachment({ conversationId, messageId, imageId, imageRevis
   </div>;
 }
 
+function ScreenReminderFeedback({ messageId, choice }: { messageId: string; choice: ScreenEvent['reminder_feedback'] }) {
+  const { dispatch, conversationId } = useContext(HostContext);
+  const [status, setStatus] = useState<'ready' | 'saving' | 'failed'>('ready');
+  const record = (value: 'mute_similar' | 'dismiss') => {
+    setStatus('saving');
+    const sent = dispatch('screenReminderFeedback', { conversationId, messageId, choice: value },
+      result => setStatus(result.ok ? 'ready' : 'failed'));
+    if (!sent) setStatus('failed');
+  };
+  return <div className="event-feedback" aria-live="polite">
+    {choice ? <span>{choice === 'mute_similar' ? '已减少同类提醒' : '已略过这次'}</span> : <>
+      <button className="event-toggle" type="button" disabled={status === 'saving'}
+        data-testid="screen-less-often" onClick={() => record('mute_similar')}>减少同类提醒</button>
+      <button className="event-toggle" type="button" disabled={status === 'saving'}
+        onClick={() => record('dismiss')}>这次不用</button>
+      {status === 'failed' && <span>未能记录，请稍后重试。</span>}
+    </>}
+  </div>;
+}
+
 function ChatMessageView() {
   const message = useAuiState((value) => value.message);
   const { dispatch, focusRequest, conversationId, busy, findMatches, findMatchId, displayedError,
@@ -298,6 +318,8 @@ function ChatMessageView() {
           <div className="event-app">{isCamera ? `摄像头情境${meta.screen_event.app_name ? ` · ${meta.screen_event.app_name}` : ''}` : meta.screen_event.app_name || '屏幕情境'}<span>{meta.screen_event.observed_at || ''}</span></div>
           <p>{meta.screen_event.context_summary || '暂无情境摘要'}</p>
           {meta.screen_event.event_type && <span className="event-type">{meta.screen_event.event_type}</span>}
+          {!isCamera && !meta.screen_event.proposal && <ScreenReminderFeedback
+            key={message.id} messageId={message.id} choice={meta.screen_event.reminder_feedback} />}
         </div>}
       </div>}
       {isUser && meta.image_id && /^[0-9a-f]{64}$/.test(meta.image_id) &&

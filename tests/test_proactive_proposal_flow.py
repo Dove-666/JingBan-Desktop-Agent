@@ -358,6 +358,10 @@ class ProactiveProposalBackendIntegrationTests(unittest.TestCase):
             self.settings.save_api_settings(ApiSettings(server.base_url, "chat-model", 5))
             self.settings.save_api_key(LOCAL_TEST_KEY)
             session = ApplicationController(PetConfig(), settings=self.settings)
+            from tests.test_perception_integration import SyntheticScene
+            session.perception.observer = SyntheticScene().observer()
+            self.assertTrue(session.perception.update_settings(PerceptionSettings(enabled=True, allow_remote=True)))
+            session.perception._timer.stop()
             session.pet_controller.asset_player.directory = self.dir / "empty-animations"
             session.show()
             self.app.processEvents()
@@ -388,13 +392,23 @@ class ProactiveProposalBackendIntegrationTests(unittest.TestCase):
                 self.assertEqual(old_msgs[ref_dismiss["message_id"]]["screen_event"]["metadata"]["proposal"]["status"], "dismissed")
 
                 # Explain opens chat window, switches back to old_cid, and dispatches after history loads.
-                server.enqueue(json.dumps({"reply": "解释完毕：缺少模块。", "emotion": "calm"}, ensure_ascii=False))
+                reply = "解释完毕：缺少模块。"
+                server.enqueue(json.dumps({"reply": reply, "emotion": "calm"}, ensure_ascii=False))
+                focus = QSignalSpy(session.chat.message_focus_requested)
                 session.handle_proactive_proposal(old_cid, ref_explain["message_id"], "explain")
-                spin_until(lambda: session.chat.current_conversation_id == old_cid and not session.chat.history_loading)
+                self.assertEqual(session.chat.current_conversation_id, old_cid)
+                # A cold WebEngine window can delay delivery of the queued Qt signal
+                # even when the SQLite worker has already finished.
+                spin_until(lambda: not session.chat.history_loading and focus.count() > 0, timeout=12)
+                self.assertEqual(focus.count(), 1)
+                self.assertEqual(focus.at(0), [ref_explain["message_id"]])
                 spin_until(lambda: not session.chat.busy and not session.chat._runner._tasks and bool(server.requests))
                 self.assertIsNotNone(session.chat_window)
                 self.assertTrue(session.chat_window.isVisible())
+                self.assertEqual(session.chat.current_conversation_id, old_cid)
+                self.assertEqual(len(server.requests), 1)
                 old_msgs = {m["id"]: m for m in session.chat.store.load_messages(old_cid)}
+                self.assertEqual(sum(m["content"] == reply for m in old_msgs.values()), 1)
                 self.assertEqual(old_msgs[ref_explain["message_id"]]["screen_event"]["metadata"]["proposal"]["status"], "accepted_explain")
             finally:
                 session.shutdown()

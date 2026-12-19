@@ -69,10 +69,10 @@ class SnapshotSettings:
         return "owned-synthetic-never-sent-key"
 
     def load_perception_settings(self):
-        return PerceptionSettings()
+        return PerceptionSettings(enabled=True, allow_remote=True, remote_origin="http://127.0.0.1:1")
 
     def load_camera_settings(self):
-        return CameraSettings()
+        return CameraSettings(enabled=True, allow_remote=True, remote_origin="http://127.0.0.1:1")
 
     def save_perception_settings(self, settings):
         raise AssertionError("Character snapshot checks must not persist visual settings")

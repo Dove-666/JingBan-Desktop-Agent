@@ -1,11 +1,8 @@
-# 启动图标
+# 鲸伴启动图标
 
-当前选用用户确认的 **P01 经典笑脸**，来自 `concepts/2026-11-15-pixel/P01-classic.png`。`whale-maid-pixel.png` 是该透明 PNG 的原样副本；不是桌宠动画或聊天角色立绘。
+当前使用 H 款「抿嘴小鲸」。[黄底原稿](whale-maid-smile.png) 为 1254 × 1254 像素，来自以鲸鱼娘动画原画为参考的内置 ImageGen 选稿。桌宠动作、聊天头像和角色立绘保持原样。
 
-- Windows：`windows/whale-maid.ico` 包含 16、20、24、32、40、48、64、96、128、256 像素尺寸，用于程序、安装器、桌面快捷方式和托盘。
-- Android：前景为相同 P01 的尺寸适配版本；自适应图标使用简洁浅色背景，并留出系统裁切空间。
-- 历史选稿保留在 `concepts/`，不会加入 Windows 运行包。旧的 `android/whale-maid-icon-v1.png` 是历史来源，不再代表当前启动图标。
-
-Windows 格式导出：在仓库根目录运行 `.venv/Scripts/python.exe tools/export_launcher_icon.py`。原始图案与透明底保持不变，仅转换尺寸和 ICO 格式。
-
-生成方式、参考图和提示词见 `concepts/2026-11-15-pixel/prompts.json`。原图由内置 image_gen 生成，P01 于 2026-11-15 选定。
+- Windows 的 [多尺寸 ICO](windows/whale-maid.ico) 使用选稿预览中的圆角，保留黄色底色。程序、网页桥、安装器、快捷方式和托盘使用同一图案。包含 16、20、24、32、40、48、64、96、128 和 256 像素。
+- Android 的普通与圆形入口共用一份原始 PNG。居中显示并开启双线性过滤，由系统裁切外形。背景使用相近的奶油黄色。
+- 在仓库根目录运行 `.venv/Scripts/python.exe tools/export_launcher_icon.py` 可重新导出两个平台的资源。
+- [P01 像素原稿](whale-maid-pixel.png)、旧版 Android 图稿和历次选稿继续保留。安装包不包含备选图集。

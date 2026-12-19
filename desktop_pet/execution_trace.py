@@ -130,6 +130,10 @@ def merge_execution(current, incoming):
         return incoming
     if current["state"] == "cancelled" and incoming["state"] != "cancelled":
         return current
+    # Cleanup can finish on the same clock tick as its provisional Stop.
+    # A delayed snapshot from that attempt is never a newer outcome.
+    if current["state"] == "failed" and incoming["state"] == "interrupted":
+        return current
     if current["state"] in TERMINAL_STATES and incoming["state"] == "running":
         return current
     if incoming["duration_ms"] < current["duration_ms"]:
@@ -220,14 +224,17 @@ class ExecutionTrace:
                 if gui_model:
                     self._value["context"]["gui_model"] = gui_model
 
-    def finish(self, state, *, replace_completed=False):
+    def finish(self, state, *, replace_completed=False, resolve_stop=False):
         if state not in TERMINAL_STATES:
             raise ValueError("invalid execution outcome")
         with self._lock:
-            if (replace_completed and state == "failed"
-                    and self._value["state"] in {"completed", "needs_user"}):
+            previous = self._value["state"]
+            # A pending Stop is durable while the adapter unwinds. Only its
+            # owner may replace that summary with the actual cleanup result.
+            if ((replace_completed and state == "failed" and previous in {"completed", "needs_user"})
+                    or (resolve_stop and previous == "interrupted" and state in {"cancelled", "failed"})):
                 self._value["events"] = [event for event in self._value["events"]
-                                         if event["id"] not in {"summary:completed", "summary:needs_user"}]
+                                         if event["id"] != "summary:" + previous]
                 self._value["state"] = "running"
             if self._value["state"] != "running":
                 return self.snapshot()

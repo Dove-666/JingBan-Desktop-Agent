@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, QRectF, QTextBoundaryFinder, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QFontMetricsF, QMouseEvent
 from PySide6.QtTest import QSignalSpy, QTest
 from PySide6.QtWidgets import QApplication, QMenu
 
@@ -289,7 +289,10 @@ class SpeechBubbleTests(unittest.TestCase):
 
     def test_linked_paginated_reply_pauses_on_hover_and_footer_can_move_both_directions(self):
         text = "一行。\n" * 5
-        area = patch("desktop_pet.bubble.work_area", return_value=QRect(0, 0, 320, 160))
+        # At 14 pt allow three lines plus the footer on the first page.
+        # A shorter area can force a third page and trigger the preview notice.
+        line_height = QFontMetricsF(self.bubble.font(), self.bubble).height()
+        area = patch("desktop_pet.bubble.work_area", return_value=QRect(0, 0, 320, 56 + math.ceil(5.1 * line_height)))
         area.start()
         self.addCleanup(area.stop)
         self.bubble.say(text.rstrip(), 1000, conversation_link={
@@ -443,14 +446,23 @@ class SpeechBubbleTests(unittest.TestCase):
 
     def test_controller_preserves_full_comment_and_allows_more_reading_time(self):
         controller = PetController(self.pet, LocalScaleSettings())
-        controller.respond("短句", "neutral")
+        self.assertTrue(controller.respond("短句", "neutral"))
         short_duration = self.bubble.hide_timer.interval()
-        controller.respond(COMMENT_160, "happy", conversation_link={
-            "conversation_id": "local", "message_id": "screen-comment", "source_kind": "screen"})
-        self.assert_complete_comment(COMMENT_160)
+        link = {"conversation_id": "local", "message_id": "screen-comment", "source_kind": "screen"}
+        self.assertTrue(controller.respond(COMMENT_80, "happy", conversation_link=link))
+        self.assert_complete_comment(COMMENT_80)
         self.assertGreater(self.bubble.hide_timer.interval(), short_duration)
+        # Use the unlinked full layout to measure whether the linked preview
+        # exceeds its two-page cap at the current Windows font metrics.
+        self.assertTrue(self.bubble.say(COMMENT_160, 1000))
+        self.assert_complete_comment(COMMENT_160)
+        full_page_count = len(self.bubble._pages)
+        self.assertTrue(controller.respond(COMMENT_160, "happy", conversation_link=link))
+        self.assertEqual(self.bubble._source_text, COMMENT_160)
+        self.assertEqual(self.bubble._conversation_link, link)
+        self.assert_complete_comment(LONG_REPLY_NOTICE if full_page_count > 2 else COMMENT_160)
         self.assertGreaterEqual(self.bubble.hide_timer.interval(), 15000)
-        controller.respond(COMMENT_160 * 8, "neutral")
+        self.assertFalse(controller.respond(COMMENT_160 * 8, "neutral"))
         self.assertFalse(self.bubble.isVisible(), "Unlinked ordinary chat must also suppress long speech")
         self.assertEqual(self.bubble._text, "")
 
@@ -471,7 +483,7 @@ class SpeechBubbleTests(unittest.TestCase):
         }
         actions = QSignalSpy(self.bubble.proposal_action_requested)
         opens = QSignalSpy(self.bubble.conversation_requested)
-        implicit_feedback = QSignalSpy(self.bubble.feedback_observed)
+        receipts = QSignalSpy(self.bubble.feedback_observed)
 
         for choice in ("agent", "explain", "dismiss"):
             with self.subTest(choice=choice):
@@ -523,7 +535,7 @@ class SpeechBubbleTests(unittest.TestCase):
         self.assertEqual(opens.at(0), ["conv-prop", "msg-prop"])
         self.bubble.say("稍后在聊天中处理", 18000, conversation_link=link)
         self.bubble._timeout_dismiss()
-        self.assertEqual(implicit_feedback.count(), 0)
+        self.assertEqual([receipts.at(i)[2] for i in range(receipts.count())], ["bubble_click", "natural_expire"])
         self.assertEqual(actions.count(), 3)
 
         for index, choice in enumerate(("snooze_app", "less_often")):
@@ -536,7 +548,7 @@ class SpeechBubbleTests(unittest.TestCase):
             menu.close()
             self.assertEqual(actions.at(actions.count()-1), ["conv-prop", "msg-prop", choice])
             self.assertFalse(self.bubble.isVisible())
-        self.assertEqual(implicit_feedback.count(), 0)
+        self.assertEqual(receipts.count(), 2)
 
         # Ordinary feedback clears proposal geometry and restores transparent passthrough.
         self.bubble.say("普通反馈", 5000)

@@ -245,7 +245,8 @@ def _safe_context_content(role, content, api_key):
 
 
 class ApiClient:
-    def __init__(self) -> None:
+    def __init__(self, *, follow_redirects: bool = True) -> None:
+        self._follow_redirects = follow_redirects
         self._cancelled = threading.Event()
         self._tasks_lock = threading.Lock()
         self._tasks: set[tuple[asyncio.AbstractEventLoop, asyncio.Task]] = set()
@@ -274,10 +275,20 @@ class ApiClient:
             except RuntimeError:
                 pass  # The worker's event loop has already finished.
 
-    async def _request(self, settings: ApiSettings, api_key: str, messages: list[dict], output_tokens=None):
+    def _transport_options(self, settings, visual_grants):
+        # A 307/308 would resend the entire POST, including any automatic
+        # visual history attached to a streaming text turn.
+        if self._follow_redirects and not visual_grants:
+            return {}
+        if any(grant.is_set() for grant in visual_grants):
+            raise ApiError("cancelled", "画面授权已改变，请重新发送文字消息。")
+        return {"http_client": httpx.AsyncClient(follow_redirects=False, timeout=settings.timeout_seconds)}
+
+    async def _request(self, settings: ApiSettings, api_key: str, messages: list[dict], output_tokens=None,
+                       *, visual_grants=()):
         async with AsyncOpenAI(
             api_key=api_key, base_url=settings.base_url,
-            timeout=settings.timeout_seconds, max_retries=0,
+            timeout=settings.timeout_seconds, max_retries=0, **self._transport_options(settings, visual_grants),
         ) as client:
             options = _output_limit_option(settings, output_tokens)
             body = reasoning_body(settings.base_url, settings.model, value=settings.reasoning_effort,
@@ -288,17 +299,19 @@ class ApiClient:
             return await client.chat.completions.create(model=settings.model, messages=messages, **options)
 
     async def _run_request(self, settings: ApiSettings, api_key: str, messages: list[dict], output_tokens=None,
-                           cancellation_event=None):
-        request = (self._request(settings, api_key, messages) if output_tokens is None
-                   else self._request(settings, api_key, messages, output_tokens))
+                           cancellation_event=None, *, visual_grants=()):
+        options = {"visual_grants": visual_grants} if visual_grants else {}
+        request = (self._request(settings, api_key, messages, **options) if output_tokens is None
+                   else self._request(settings, api_key, messages, output_tokens, **options))
         return await self._run_operation(request, settings.timeout_seconds, cancellation_event)
 
     async def _request_stream(self, settings, api_key, messages, projection, on_delta,
-                              output_tokens=None, cancellation_event=None):
+                              output_tokens=None, cancellation_event=None, *, visual_grants=()):
         """Consume exactly one billable request; ignore every non-content delta."""
         fallback_deadline = asyncio.get_running_loop().time() + settings.timeout_seconds
         async with AsyncOpenAI(api_key=api_key, base_url=settings.base_url,
-                              timeout=settings.timeout_seconds, max_retries=0) as client:
+                              timeout=settings.timeout_seconds, max_retries=0,
+                              **self._transport_options(settings, visual_grants)) as client:
             options = _output_limit_option(settings, output_tokens)
             body = reasoning_body(settings.base_url, settings.model, value=settings.reasoning_effort,
                 profile=settings.reasoning_profile, budget_tokens=settings.reasoning_budget_tokens,
@@ -489,7 +502,7 @@ class ApiClient:
 
     def complete_context(self, settings: ApiSettings, api_key: str, messages: list[dict], *, output_tokens=None,
                          cancellation_event=None, allow_agent_routing=False, on_delta=None,
-                         on_context_exceeded=None) -> ChatReply:
+                         on_context_exceeded=None, visual_grants=()) -> ChatReply:
         """Send admitted context whole; None leaves output policy to the model."""
         if ((output_tokens is not None and (not isinstance(output_tokens, int)
                 or isinstance(output_tokens, bool) or output_tokens < 32)) or not isinstance(messages, list)
@@ -508,6 +521,7 @@ class ApiClient:
             projection = ReplyStream(api_key, defer_plain=allow_agent_routing) if on_delta is not None else None
             try:
                 raw = self.request_text(settings, api_key, safe, output_tokens=output_tokens,
+                    **({"visual_grants": visual_grants} if visual_grants else {}),
                     cancellation_event=cancellation_event, **({"_stream": (projection, on_delta)} if projection else {}))
                 parsed = parse_reply(raw, allow_agent_routing=allow_agent_routing)
                 break
@@ -564,7 +578,7 @@ class ApiClient:
             return False
 
     def request_text(self, settings: ApiSettings, api_key: str, messages: list[dict], *, output_tokens=None,
-                     cancellation_event=None, _stream=None) -> str:
+                     cancellation_event=None, _stream=None, visual_grants=()) -> str:
         """Shared transport for text chat and trusted internal multimodal messages."""
         settings.validate(require_model=True)
         if not api_key or not api_key.strip():
@@ -583,12 +597,14 @@ class ApiClient:
         try:
             if self._cancelled.is_set() or cancellation_event is not None and cancellation_event.is_set():
                 raise ApiError("cancelled", "请求已取消。")
+            options = {"visual_grants": visual_grants} if visual_grants else {}
             if _stream is not None:
                 projection, on_delta = _stream
                 return asyncio.run(self._run_operation(self._request_stream(
-                    settings, api_key, messages, projection, on_delta, output_tokens, cancellation_event),
+                    settings, api_key, messages, projection, on_delta, output_tokens, cancellation_event, **options),
                     None, cancellation_event))
-            completion = asyncio.run(self._run_request(settings, api_key, messages, output_tokens, cancellation_event))
+            completion = asyncio.run(self._run_request(settings, api_key, messages, output_tokens, cancellation_event,
+                                                      **options))
             if not completion.choices:
                 raise ApiError("empty_response", "服务商返回了空回复，请检查模型设置后重试。")
             content = completion.choices[0].message.content

@@ -78,6 +78,10 @@ class PetControllerTests(unittest.TestCase):
         )
 
     def test_proactive_motion_is_visible_without_speech_and_drag_has_priority(self):
+        self.assertFalse(self.controller.respond("鲸" * 80, "happy"))
+        self.assertFalse(self.pet.bubble.isVisible())
+        self.pet.show()
+        self.app.processEvents()
         self.controller.play_motion("thinking")
         self.assertEqual(self.controller.expression, "thinking")
         self.assertEqual(self.pet.animation.state, AnimationState.SURPRISED)
@@ -85,8 +89,12 @@ class PetControllerTests(unittest.TestCase):
         self.pet.animation.start_dragging()
         self.controller.play_motion("neutral")
         self.assertEqual(self.pet.animation.state, AnimationState.DRAGGING)
-        self.controller.respond("鲸" * 80, "happy")
+        # An archived proactive comment can page at high DPI. Unlinked chat
+        # feedback is deliberately compact and may be omitted on this display.
+        self.assertTrue(self.controller.respond("鲸" * 80, "happy", conversation_link={
+            "conversation_id": "synthetic", "message_id": "screen", "source_kind": "screen"}))
         self.assertEqual(self.pet.bubble._text, "鲸" * 80)
+        self.assertEqual(self.pet.animation.state, AnimationState.DRAGGING)
 
     @staticmethod
     def file_hash(path):

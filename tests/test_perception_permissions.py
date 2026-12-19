@@ -21,7 +21,7 @@ from tests.test_perception_integration import SyntheticScene
 
 class PermissionStore:
     def __init__(self):
-        self.persisted = PerceptionSettings(enabled=True, allow_remote=True)
+        self.persisted = PerceptionSettings(enabled=True, allow_remote=True, remote_origin="http://127.0.0.1:9")
         self.saved = []
         self.fail = False
 

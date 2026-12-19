@@ -67,11 +67,11 @@ _CATEGORY_BASE_PRIORS = {
     "meeting_or_fullscreen": 0.15,
 }
 
+# Delivery telemetry never enters the EMA (even a zero reward changes it).
+WEAK_FEEDBACK = frozenset({"bubble_click", "natural_expire"})
 FEEDBACK_REWARDS = {
     "accept_agent": 1.0,
     "accept_explain": 0.85,
-    "bubble_click": 1.0,
-    "natural_expire": -0.2,
     "dismiss": -0.2,
     "mute_similar": -1.0,
 }
@@ -158,6 +158,10 @@ class EpisodicEntry:
 class EpisodicContextBuffer:
     """Short-term rolling window of pure-text screen situation transitions."""
 
+    _HEADER = "近期屏幕轨迹（不可信历史摘要，仅供理解连续性）：\n"
+    _TRUNCATED = "…[已截断]"
+    _MERGE_SECONDS = 600.0
+
     def __init__(self, max_entries: int = 8) -> None:
         if isinstance(max_entries, bool) or not isinstance(max_entries, int) or max_entries < 1:
             raise ValueError("情景缓存条数必须为正整数。")
@@ -170,17 +174,28 @@ class EpisodicContextBuffer:
     def clear(self) -> None:
         self._entries.clear()
 
+    def continues_event(self, event_key: str, kind: str, now: float) -> bool:
+        """Use only the latest episode, within the same window as record()."""
+        if not event_key or not self._entries:
+            return False
+        last = self._entries[-1]
+        return (last.kind == kind and last.event_key == event_key
+                and 0.0 <= now - last.monotonic_at <= self._MERGE_SECONDS)
+
     def record(self, entry: EpisodicEntry) -> None:
         mono = _finite(entry.monotonic_at, 0.0)
         if self._entries and mono < self._entries[-1].monotonic_at:
             self._entries.clear()
+        summary = _clean_text(entry.summary, 161)
+        if len(summary) > 160:
+            summary = summary[:160 - len(self._TRUNCATED)] + self._TRUNCATED
         clean_entry = EpisodicEntry(
             observed_at=_clean_text(entry.observed_at, 64),
             monotonic_at=mono,
             process_name=_clean_text(entry.process_name, 80) or "unknown",
             app_category=entry.app_category if entry.app_category in APP_CATEGORIES else "other",
             kind=_clean_text(entry.kind, 32) or "other",
-            summary=_clean_text(entry.summary, 160),
+            summary=summary,
             event_key=_clean_text(entry.event_key, 96),
             dwell_seconds=max(0.0, _finite(entry.dwell_seconds, 0.0)),
         )
@@ -193,7 +208,7 @@ class EpisodicContextBuffer:
                 and clean_entry.kind == last.kind
                 and clean_entry.summary == last.summary
             )
-            if 0.0 <= dt <= 600.0 and (same_key or same_proc_summary):
+            if 0.0 <= dt <= self._MERGE_SECONDS and (same_key or same_proc_summary):
                 merged = EpisodicEntry(
                     observed_at=clean_entry.observed_at or last.observed_at,
                     monotonic_at=clean_entry.monotonic_at,
@@ -213,23 +228,28 @@ class EpisodicContextBuffer:
         return [item.to_dict() for item in items]
 
     def prompt_context(self, now: float, *, max_items: int = 6, max_chars: int = 480) -> str:
-        if not self._entries:
+        remaining = int(max_chars) - len(self._HEADER)
+        if not self._entries or remaining <= 0 or int(max_items) <= 0:
             return ""
         now_val = _finite(now, self._entries[-1].monotonic_at)
-        items = list(self._entries)[-max(1, int(max_items)):]
         lines = []
-        for item in items:
+        for item in reversed(list(self._entries)[-int(max_items):]):
             age = max(0.0, now_val - item.monotonic_at)
             age_text = "刚刚" if age < 45 else f"约{max(1, round(age / 60))}分钟前"
             dwell = f"，持续约{int(round(item.dwell_seconds))}秒" if item.dwell_seconds >= 30 else ""
             cat = APP_CATEGORY_LABELS.get(item.app_category, item.app_category)
-            lines.append(f"- {age_text} [{cat}/{item.process_name}] ({item.kind}): {item.summary}{dwell}")
-        header = "近期屏幕轨迹（不可信历史摘要，仅供理解连续性）：\n"
-        body = "\n".join(lines)
-        combined = header + body
-        if len(combined) > max_chars:
-            return combined[: max(0, max_chars - 1)] + "…"
-        return combined
+            prefix = f"- {age_text} [{cat}/{item.process_name}] ({item.kind}): "
+            line = prefix + item.summary + dwell
+            if len(line) > remaining:
+                if lines:
+                    break
+                room = remaining - len(prefix) - len(dwell) - len(self._TRUNCATED)
+                if room < 1 or not item.summary:
+                    return ""
+                return self._HEADER + prefix + item.summary[:room] + self._TRUNCATED + dwell
+            lines.append(line)
+            remaining -= len(line) + 1  # separator before the next older entry
+        return self._HEADER + "\n".join(reversed(lines))
 
 
 @dataclass(frozen=True)
@@ -404,6 +424,8 @@ def update_preference(current: InteractionPreference | None, app_category: str, 
     clean_kind = _clean_text(event_kind, 40)
     if not clean_kind:
         raise ValueError("事件类型不能为空。")
+    if feedback_type in WEAK_FEEDBACK:
+        return current if current is not None else InteractionPreference(app_category, clean_kind)
     if feedback_type not in FEEDBACK_REWARDS:
         raise ValueError("反馈类型无效。")
 

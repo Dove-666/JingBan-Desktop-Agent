@@ -1,2 +1,6 @@
 # Source and patch manifests hash exact upstream bytes on every platform.
 * -text
+
+# The Windows helper and the reviewed patch hash these two local files with CRLF.
+patches/MANIFEST.json text eol=crlf
+patches/native-response-admission.patch text eol=crlf

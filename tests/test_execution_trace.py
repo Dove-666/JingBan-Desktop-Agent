@@ -70,6 +70,23 @@ class ExecutionTraceDataTests(unittest.TestCase):
         running["duration_ms"] = stopped["duration_ms"] + 10000
         self.assertEqual(merge_execution(stopped, running)["state"], "cancelled")
 
+    def test_only_explicit_stop_resolution_can_replace_interrupted_summary(self):
+        for outcome in ("cancelled", "failed"):
+            with self.subTest(outcome=outcome):
+                trace = ExecutionTrace("fixture")
+                pending = trace.finish("interrupted")
+                self.assertEqual(trace.finish(outcome, replace_completed=True), pending)
+                self.assertEqual(trace.finish("completed", resolve_stop=True), pending)
+                final = trace.finish(outcome, resolve_stop=True)
+                self.assertEqual(final["state"], outcome)
+                self.assertEqual(final["started_at"], pending["started_at"])
+                self.assertGreaterEqual(final["duration_ms"], pending["duration_ms"])
+                self.assertEqual([e["id"] for e in final["events"] if e["kind"] == "summary"],
+                                 ["summary:" + outcome])
+                self.assertFalse(trace.event("late", "progress", "迟到的进度"))
+                for late in ("cancelled", "failed", "interrupted", "completed"):
+                    self.assertEqual(trace.finish(late, resolve_stop=True), final)
+
     def test_store_copies_completed_trace_atomically_and_recovers_interrupted_trace(self):
         with tempfile.TemporaryDirectory(prefix="aura-trace-store-") as directory:
             path = Path(directory) / "archive.sqlite3"
@@ -235,6 +252,32 @@ class ExecutionTraceControllerTests(unittest.TestCase):
         self.assertEqual(len(archived), 1)
         self.assertEqual(archived[0]["metadata"]["execution"]["state"], "cancelled")
         self.assertEqual(self.chat.messages[0]["metadata"]["execution"]["state"], "cancelled")
+
+    def test_unconfirmed_stop_keeps_failure_when_pending_trace_rearrives_on_same_tick(self):
+        self.api.route = {"kind": "tools", "task": "fixture"}
+        self.agent.hold = self.agent.ignore_cancellation = True
+        self.agent.failure = AgentError("stop_unconfirmed", "结束状态尚未确认")
+        self.assertTrue(self.chat.send("帮我创建一个测试文件"))
+        self.spin(self.agent.started.is_set)
+        cid, mid = self.chat.current_conversation_id, self.chat.messages[0]["id"]
+        trace = self.chat._active_request["trace"]
+        with patch.object(trace, "_elapsed", return_value=trace._elapsed()):
+            self.assertTrue(self.chat.stop_request())
+            self.spin(lambda: not self.chat._pending_cancel_count.get(cid))
+            stale = self.chat.store.load_messages(cid)[0]["metadata"]["execution"]
+            self.assertEqual(stale["state"], "interrupted")
+            self.agent.release.set()
+            self.finish()
+        final = self.chat.store.load_messages(cid)[0]["metadata"]["execution"]
+        self.assertEqual(final["state"], "failed")
+        self.assertEqual(stale["duration_ms"], final["duration_ms"])
+        self.chat.store.update_execution(cid, mid, stale)
+        self.chat._execution_changed.emit(cid, mid, stale)
+        self.app.processEvents()
+        for rows in (self.chat.messages, ConversationStore(self.chat.store.path).load_messages(cid)):
+            self.assertEqual(rows[0]["metadata"]["request_status"], "failed")
+            self.assertEqual(rows[0]["metadata"]["agent_error_code"], "stop_unconfirmed")
+            self.assertEqual(rows[0]["metadata"]["execution"], final)
 
     def test_needs_user_and_failed_trace_states_are_persisted(self):
         self.api.route = {"kind": "tools", "task": "fixture"}

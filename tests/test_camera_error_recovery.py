@@ -169,7 +169,7 @@ class CameraErrorRecoveryTests(unittest.TestCase):
         self.assertEqual(self.controller.history[-1]["原因"], "analysis_failed")
 
     def test_screen_uses_same_persistent_error_contract_and_chinese_history(self):
-        self.store.screen = self.store.screen.__class__(enabled=True, allow_remote=True)
+        self.store.screen = self.store.screen.__class__(enabled=True, allow_remote=True, remote_origin="http://127.0.0.1:9")
         scene = SyntheticScene()
         screen = PerceptionController(self.store, self.pet, self.chat, observer=scene.observer(),
                                       analyzer_factory=lambda: self.analyzer, clock=lambda: 1000.)
