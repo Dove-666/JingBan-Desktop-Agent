@@ -35,6 +35,10 @@ class MockApiServer:
                     owner.requests.append(request)
                     owner.received.set()
                     plan = owner.plans.get(timeout=2)
+                release = plan.get("release")
+                if release is not None and not release.wait(timeout=6):
+                    self.send_error(504, "Test response was never released")
+                    return
                 time.sleep(plan["delay"])
                 if plan["status"] != 200:
                     body = {"error": {"message": plan["content"], "type": "test_error", "code": "test_error"}}
@@ -72,8 +76,8 @@ class MockApiServer:
         self.base_url = f"http://127.0.0.1:{self._server.server_port}/v1"
         self._thread = threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
 
-    def enqueue(self, content="你好呀！", *, status=200, delay=0, body=None):
-        self.plans.put({"content": content, "status": status, "delay": delay, "body": body})
+    def enqueue(self, content="你好呀！", *, status=200, delay=0, body=None, release=None):
+        self.plans.put({"content": content, "status": status, "delay": delay, "body": body, "release": release})
 
     def __enter__(self):
         self._thread.start()
