@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/branding/whale-maid-pixel.png" width="112" alt="鲸伴像素鲸鱼娘图标">
+  <img src="assets/branding/whale-maid-smile.png" width="112" alt="鲸伴黄底浅笑鲸鱼娘图标">
 </p>
 
 # 鲸伴 AURA
@@ -33,7 +33,7 @@
 
 **课程设计终版：Windows 1.1.2 / Android 1.21.2。** [终版源码](https://github.com/Dove-666/JingBan-Desktop-Agent/tree/9a6b7847368e550725d01965bbf01c65ac4396b5)已合并。上方发布页提供与课程终版对应的两个安装包及 SHA-256 校验和。
 
-当前源码版本为 **Windows 1.1.3 / Android 1.21.3**。上面的公开下载链接仍指向已发布的课程终版。
+当前源码版本为 **Windows 1.1.4 / Android 1.21.4**。上面的公开下载链接仍指向已发布的课程终版。
 
 **观察与隐私**　新配置默认关闭屏幕观察、摄像头和两者的画面发送。填写 API 只配置服务。需要观察时，在设置里分别开启本地观察和对应服务的画面发送。托盘里的「演示模式」会同时暂停两种观察与主动提醒，手动文字聊天仍可用。隐藏桌宠不会暂停观察。详见[观察范围和授权](docs/GETTING_STARTED.md#屏幕感知)。
 

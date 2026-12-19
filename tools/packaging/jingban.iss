@@ -8,7 +8,7 @@
   #error ChineseLanguage must point at the verified Chinese translation
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.1.3"
+  #define AppVersion "1.1.4"
 #endif
 
 [Setup]
@@ -20,6 +20,7 @@ AppPublisher=鲸伴
 DefaultDirName={localappdata}\Programs\Jingban
 DefaultGroupName=鲸伴
 DisableProgramGroupPage=yes
+AllowNoIcons=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
