@@ -135,6 +135,11 @@ def capture_foreground(info: ForegroundInfo) -> QImage:
     return capture_visible_window(info.hwnd)
 
 
+def is_input_pause(idle_seconds: float) -> bool:
+    """A short break in input, distinct from active typing or extended absence."""
+    return 3.0 <= idle_seconds < 90.0
+
+
 class ScreenObserver:
     def __init__(self, metadata_provider=None, capture=None, own_pid=None):
         self._metadata = metadata_provider or windows_foreground
@@ -191,17 +196,22 @@ class ScreenObserver:
     def is_current(self, observation: Observation, settings: PerceptionSettings) -> bool:
         return self._is_current(observation, settings)
 
+    def is_current_pause(self, observation: Observation, settings: PerceptionSettings) -> bool:
+        """Recheck a short input pause from metadata only. Never recapture for delivery."""
+        return self._is_current(observation, settings, require_pause=True)
+
     def is_current_explicit(self, observation: Observation, settings: PerceptionSettings) -> bool:
         """Revalidate a manual request, without treating local idle as inactivity."""
         return self._is_current(observation, settings, explicit=True)
 
-    def _is_current(self, observation, settings, *, explicit=False):
+    def _is_current(self, observation, settings, *, explicit=False, require_pause=False):
         if explicit and not settings.enabled:
             return False
         info = self._info()
         return ((info.hwnd, info.pid, info.title) ==
                 (observation.info.hwnd, observation.info.pid, observation.info.title)
-                and not self._safety(info, settings, explicit=explicit))
+                and not self._safety(info, settings, explicit=explicit)
+                and (not require_pause or is_input_pause(info.idle_seconds)))
 
     def observe(self, settings: PerceptionSettings) -> Observation:
         return self._observe(settings)

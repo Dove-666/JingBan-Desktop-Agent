@@ -146,6 +146,8 @@ svg { flex: 0 0 auto; }
 .screen-event { margin-bottom: 12px; }
 .event-toggle { display: inline-flex; gap: 5px; align-items: center; color: #596b82; padding: 4px 0; font-size: 11px; line-height: 18px; border: 0; background: transparent; text-align: left; }
 .event-toggle:hover { color: #315b91; }
+.event-feedback { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 16px; margin-top: 6px; }
+.event-feedback .event-toggle { font-size: 12px; text-decoration: underline; text-underline-offset: 3px; }
 .event-details { padding: 13px 15px; border: 1px solid #dbe3ee; background: #f5f8fc; border-radius: 9px; margin: 7px 0 13px; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; }
 .event-app { display: flex; gap: 12px; flex-wrap: wrap; justify-content: space-between; font-weight: 550; color: #374d69; }.event-app span { color: #5f6f85; font-size: 10px; font-weight: 400; }
 .event-details p { color: #52637a; margin: 8px 0 0; white-space: pre-wrap; }.event-type { display: block; font-size: 10px; color: #5f6f85; margin-top: 6px; }

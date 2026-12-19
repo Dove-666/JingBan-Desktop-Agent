@@ -10,6 +10,7 @@ from unittest.mock import patch
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication
 
+from desktop_pet.branding import APP_NAME
 from desktop_pet.perception.screen_observer import ForegroundInfo, ScreenObserver
 from desktop_pet.perception.settings import PerceptionSettings
 from desktop_pet.remote.desktop_capture import DesktopCaptureUnavailable, capture_desktop_image
@@ -186,7 +187,7 @@ class RemoteDesktopAssistTests(unittest.TestCase):
         agent = self.configure_agent()
         snapshot = self.rpc("desktop.snapshot")
         self.assertEqual(snapshot["error"]["code"], "desktop_capture_unavailable")
-        self.assertIn("AURA", snapshot["error"]["message"])
+        self.assertIn(f"{APP_NAME}自身窗口，未读取画面", snapshot["error"]["message"])
         with MockApiServer() as server:
             self.configure(server)
             server.enqueue(json.dumps({"reply": "本轮没有截图，请明确说明需要我做什么。", "emotion": "neutral",

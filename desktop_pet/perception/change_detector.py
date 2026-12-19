@@ -83,6 +83,7 @@ class ChangeResult:
     normalized_title: str = ""
     mean_rgb: tuple[int, int, int] = (0, 0, 0)
     grid_scores: tuple[float, ...] = ()
+    row_change: str = ""
 
 
 @dataclass(frozen=True)
@@ -99,6 +100,92 @@ class _Sample:
     dhash_usable: bool
     mean_rgb: tuple[int, int, int]
     accepted_at: float | None = None
+    row_ids: tuple[int, ...] = ()
+
+
+def _row_ids(image: QImage) -> tuple[int, ...]:
+    """Local, process-salted fingerprints of the accepted frame's scanlines."""
+    rgb = image.convertToFormat(QImage.Format.Format_RGB32)
+    data = rgb.constBits()
+    stride = rgb.bytesPerLine()
+    # Skip narrow gutters where the scrollbar itself can move. These IDs
+    # are only a veto for scrolling, never evidence for a new failure.
+    margin = rgb.width() // 32
+    left, right = 4 * margin, 4 * (rgb.width() - margin)
+    return tuple(hash(bytes(data[i + left:i + right])) for i in range(0, rgb.height() * stride, stride))
+
+
+def _has_copy_above(image: QImage, start: int, end: int, rows: int) -> bool:
+    """Verify both copies in the current bounded image, at its own row spacing."""
+    # The two blocks need not align to the 36-row sample grid. Drop solid
+    # padding at the edges of the selected band, then compare entire RGB
+    # scanlines. Nothing from the current image is kept by this check.
+    rgb = image.convertToFormat(QImage.Format.Format_RGB32)
+    stride = rgb.bytesPerLine()
+    data = bytes(rgb.constBits())
+    top = (start * rgb.height() // rows) * stride
+    bottom = ((end * rgb.height() + rows - 1) // rows) * stride
+
+    def solid(i):
+        return data[i:i + stride] == data[i:i + 4] * rgb.width()
+
+    while top < bottom and solid(top):
+        top += stride
+    while top < bottom and solid(bottom - stride):
+        bottom -= stride
+    if bottom - top < 3 * stride:
+        return False
+    match = data.find(data[top:bottom], 0, top)
+    return match >= 0 and match % stride == 0
+
+
+def _row_change(previous: _Sample, current: _Sample, score: float, image: QImage) -> str:
+    """Describe an already accepted change without retaining another frame.
+
+    For older analyzers, movement is ambiguous. Only recognize a repeat
+    when a textured block stays in place and a second copy fills a formerly
+    blank band below it. Ambiguous alignment deliberately yields no proof.
+    """
+    if previous.normalized_title != current.normalized_title or not score:
+        return ""
+    stride = current.width * 3
+    old, new = previous.pixels, current.pixels
+    before = [old[i:i + stride] for i in range(0, len(old), stride)]
+    after = [new[i:i + stride] for i in range(0, len(new), stride)]
+    changed = [i for i, row in enumerate(after) if row != before[i]]
+    if len(changed) < 3:
+        return ""
+    start, end = changed[0], changed[-1] + 1
+    block = after[start:end]
+    if (len(set(before[start:end])) == 1
+            and len({row for row in block if row != row[:3] * current.width}) >= 3
+            and _has_copy_above(image, start, end, current.height)):
+        return "appended_repeat"
+    # Vertical scrolling redistributes pixel values within each column.
+    # Allow small rounding errors from scaling. This veto never grants a
+    # retry and never changes whether a frame is sent to the analyzer.
+    column_delta = sum(abs(sum(new[i::stride]) - sum(old[i::stride])) for i in range(stride))
+    if column_delta <= score * len(new) * 255 * 0.05:
+        return "scroll"
+    # Clipped blocks change column sums. Compare at the source row pitch:
+    # scrolling by even one pixel can change every downsampled row.
+    # Require motion at both ends so a stationary header or an old error
+    # above a newly appended one cannot count as displaced content.
+    old_ids, new_ids = previous.row_ids, _row_ids(image)
+    span = max(3, math.ceil(3 * len(new_ids) / current.height))
+
+    def moved_strips(rows, other):
+        # Partly overlapping blocks share blank lines. Require three
+        # distinct displaced rows, not a change to every background pixel.
+        for i in range(len(rows) - span + 1):
+            strip = rows[i:i + span]
+            prior = other[i:i + span]
+            if strip != prior and len({a for a, b in zip(strip, prior) if a != b}) >= 3:
+                yield strip
+
+    if not set(moved_strips(old_ids, new_ids)).isdisjoint(moved_strips(new_ids, old_ids)):
+        return "scroll"
+    return ""
 
 
 class ChangeDetector:
@@ -292,6 +379,7 @@ class ChangeDetector:
         if score < self._threshold:
             return ChangeResult(
                 persistent, score, "persistent_local_change" if persistent else "stable", sample.fingerprint,
+                row_change=_row_change(baseline, sample, score, image) if persistent else "",
                 dhash=sample.dhash_hex, dhash_int=sample.dhash_int, dhash_usable=sample.dhash_usable,
                 dhash_distance=dhash_dist, active_cells=active_cells, total_cells=total_cells,
                 max_cell_score=max_cell_score, funnel_layer="spatial_grid", grid_scores=grid_scores,
@@ -323,6 +411,7 @@ class ChangeDetector:
 
         return ChangeResult(
             True, score, "scene_changed", sample.fingerprint,
+            row_change=_row_change(baseline, sample, score, image),
             dhash=sample.dhash_hex, dhash_int=sample.dhash_int, dhash_usable=sample.dhash_usable,
             dhash_distance=dhash_dist, active_cells=active_cells, total_cells=total_cells,
             max_cell_score=max_cell_score, funnel_layer="spatial_grid", grid_scores=grid_scores,
@@ -352,6 +441,7 @@ class ChangeDetector:
                 dhash_usable=sample.dhash_usable,
                 mean_rgb=sample.mean_rgb,
                 accepted_at=accepted,
+                row_ids=_row_ids(image),
             )
 
     def reset(self) -> None:

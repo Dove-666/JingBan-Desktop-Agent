@@ -554,6 +554,14 @@ class SettingsPage(QWidget, SettingsControlsMixin):
         title = QLabel("观察与隐私")
         title.setObjectName("settingsRowTitle")
         heading.addWidget(title, 1)
+        self.presentation_button = QPushButton("演示模式")
+        self.presentation_button.setObjectName("presentationMode")
+        self.presentation_button.setCheckable(True)
+        self.presentation_button.setToolTip("暂停屏幕、摄像头和主动提醒。结束演示时保留各自的暂停状态。")
+        present = getattr(self.perception_controller, "set_presentation_mode", None)
+        if callable(present):
+            self.presentation_button.clicked.connect(present)
+            heading.addWidget(self.presentation_button)
         self.pause_all_button = QPushButton("暂停全部观察")
         self.pause_all_button.setObjectName("pauseAllObservations")
         self.pause_all_button.setAccessibleName("暂停屏幕感知和摄像头观察")
@@ -589,6 +597,9 @@ class SettingsPage(QWidget, SettingsControlsMixin):
 
     def _refresh_observation_controls(self, *_args):
         states = []
+        presenting = bool(getattr(self.perception_controller, "presenting", False))
+        self.presentation_button.setChecked(presenting)
+        self.presentation_button.setText("演示中 · 结束演示" if presenting else "演示模式")
         can_pause = False
         for name, controller in self._observation_controllers():
             enabled = self._observation_enabled(controller)

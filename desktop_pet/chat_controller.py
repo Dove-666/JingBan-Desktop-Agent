@@ -22,7 +22,7 @@ from PySide6.QtCore import QObject, Qt, Signal, Slot, QTimer, QThread
 
 from .api_client import ApiClient, ApiError, ChatReply, EMOTIONS, MAX_REPLY_CHARACTERS, SYSTEM_PROMPT, redact_secret
 from .async_tasks import TaskRunner
-from .conversation_metadata import context_summary, update_session_metadata
+from .conversation_metadata import admitted_visual_sources, context_summary, update_session_metadata
 from .conversations import ConversationStore, ContextAssembler, ContextBudget, ContextBudgetError, StoreError
 from .conversations.export import export_conversation_file
 from .conversations.chronology import timestamp_key
@@ -1237,8 +1237,20 @@ class ChatController(QObject):
             previous = visible.get(item.get("id"), {})
             previous_metadata = previous.get("metadata", {})
             if isinstance(previous_metadata.get("execution"), dict):
-                incoming = item.get("metadata", {}).get("execution")
-                item.setdefault("metadata", {})["execution"] = (merge_execution(previous_metadata["execution"], incoming)
+                metadata = item.setdefault("metadata", {})
+                incoming = metadata.get("execution")
+                # A history read made while waiting for cleanup can arrive
+                # after the same attempt has already reached its final state.
+                if (metadata.get("request_status") == "interrupted"
+                        and metadata.get("agent_error_code") == "stop_unconfirmed"
+                        and previous_metadata.get("request_status") in {"cancelled", "failed"}
+                        and previous_metadata.get("agent_error_code") in {"cancelled", "stop_unconfirmed"}
+                        and isinstance(incoming, dict) and incoming.get("started_at")
+                        and incoming["started_at"] == previous_metadata["execution"].get("started_at")):
+                    metadata["request_status"] = previous_metadata["request_status"]
+                    metadata["agent_error_code"] = previous_metadata["agent_error_code"]
+                    incoming = previous_metadata["execution"]
+                metadata["execution"] = (merge_execution(previous_metadata["execution"], incoming)
                     if isinstance(incoming, dict) else deepcopy(previous_metadata["execution"]))
             if previous_metadata.get("agent_execution_started"):
                 item.setdefault("metadata", {})["agent_execution_started"] = True
@@ -1251,6 +1263,8 @@ class ChatController(QObject):
             prev_event = previous.get("screen_event")
             curr_event = item.get("screen_event")
             if isinstance(prev_event, dict) and isinstance(curr_event, dict):
+                if prev_event.get("reminder_feedback") in ("mute_similar", "dismiss"):
+                    curr_event["reminder_feedback"] = prev_event["reminder_feedback"]
                 prev_prop = (prev_event.get("metadata") or {}).get("proposal")
                 curr_prop = (curr_event.get("metadata") or {}).get("proposal")
                 if (isinstance(prev_prop, dict) and isinstance(curr_prop, dict)
@@ -1294,7 +1308,12 @@ class ChatController(QObject):
             if request is not None and unconfirmed is None:
                 if request["metadata"].get("agent_execution_started"):
                     metadata["agent_execution_started"] = True
-                metadata["request_status"] = status = "cancelled" if request["cancel"].is_set() else "pending"
+                stop = request.get("stop_snapshot")
+                if stop is not None:
+                    metadata.update(deepcopy(stop))
+                    status = stop["request_status"]
+                else:
+                    metadata["request_status"] = status = "cancelled" if request["cancel"].is_set() else "pending"
             if status == "pending" and (conversation_id, item["id"]) not in self._requests:
                 metadata["request_status"] = status = "interrupted"
             if status in RECOVERABLE_STATUSES:
@@ -1453,7 +1472,7 @@ class ChatController(QObject):
         if owner is not None and not owner.wait_invalidation(ticket, timeout=1):
             raise StoreError("本地草稿暂时无法可靠保存，聊天记录未改动，请稍后重试。")
 
-    def open_conversation(self, conversation_id, message_id=None, *, focus_message_id=None):
+    def open_conversation(self, conversation_id, message_id=None, *, focus_message_id=None, on_loaded=None):
         if self._closed or not isinstance(conversation_id, str) or not conversation_id:
             return False
         # Only a new explicit history read after an unconfirmed delete may
@@ -1526,6 +1545,11 @@ class ChatController(QObject):
                 self._reconcile_historical_reply(target, candidate, result[1], token)
             if message_id:
                 self.message_focus_requested.emit(message_id)
+            # Installing the snapshot and focusing a message both emit signals.
+            # A receiver may already have navigated elsewhere or closed the app.
+            if (on_loaded is not None and not self._closed and token == self._load_id
+                    and self._current_id == conversation_id and not self._history_loading):
+                on_loaded()
         self._runner.submit(load, finished)
         return True
 
@@ -2096,14 +2120,19 @@ class ChatController(QObject):
         if not request["commit_lock"].acquire(blocking=False):
             return False
         try:
-            if request["committed"]:
+            if request["committed"] or request.get("terminal_saved"):
                 return False
             request["cancel"].set()
             agent_stopping = bool(request.get("agent_kind") or request["metadata"].get("agent_execution_started"))
             stop_status = "interrupted" if agent_stopping else "cancelled"
-            if agent_stopping: request["metadata"]["agent_error_code"] = "stop_unconfirmed"
+            if agent_stopping:
+                request["metadata"]["agent_error_code"] = "stop_unconfirmed"
             request["trace"].finish(stop_status)
             self._save_execution(request, persist=False)
+            # Don't combine a provisional status with a later error code or
+            # trace if the worker returns before the Stop write is scheduled.
+            stop_metadata = dict(deepcopy(request["metadata"]), request_status=stop_status)
+            request["stop_snapshot"] = stop_metadata
         finally:
             request["commit_lock"].release()
         cancel = getattr(self._client, "cancel_request", None)
@@ -2119,24 +2148,21 @@ class ChatController(QObject):
             # pressed before that worker was scheduled by the thread pool.
             with request["write_lock"]:
                 target = (request["conversation_id"], request["message_id"])
-                if self._request_owners.get(target) is not request:
+                if self._request_owners.get(target) is not request or request.get("terminal_saved"):
                     return
-                saved_stop_status = "cancelled" if request.get("stop_confirmed") else stop_status
                 messages = self.store.load_messages(request["conversation_id"])
                 if any(item.get("role") == "assistant" and item.get("source") == "assistant"
                        and item.get("metadata", {}).get("reply_to") == request["message_id"] for item in messages):
                     self.store.reconcile_request(request["conversation_id"], request["message_id"])
                     return
                 if not any(item["id"] == request["message_id"] for item in messages):
-                    request["metadata"] = self._pin_image_reference(request["metadata"], messages, request["created_at"], request["content"])
+                    pinned = self._pin_image_reference(stop_metadata, messages, request["created_at"], request["content"])
                     self.store.append_message(request["conversation_id"], "user", request["content"], "user",
-                        message_id=request["message_id"], metadata=dict(request["metadata"], request_status=saved_stop_status),
+                        message_id=request["message_id"], metadata=pinned,
                         created_at=request["created_at"])
                 else:
-                    self.store.set_message_status(request["conversation_id"], request["message_id"], saved_stop_status,
-                        execution=request["trace"].snapshot(),
-                        **({"agent_error_code": request["metadata"].get("agent_error_code", "stop_unconfirmed")}
-                           if agent_stopping else {}))
+                    self.store.set_message_status(*target, stop_status, execution=stop_metadata["execution"],
+                                                  **({"agent_error_code": "stop_unconfirmed"} if agent_stopping else {}))
         cid = request["conversation_id"]
         self._pending_cancel_count[cid] = self._pending_cancel_count.get(cid, 0) + 1
         def persisted(_result, error):
@@ -2154,7 +2180,7 @@ class ChatController(QObject):
         self._set_busy(False)
         self._refresh_work_active()
         self._mark_message_status(request["conversation_id"], request["message_id"], stop_status,
-                                  metadata=request["metadata"])
+                                  metadata=stop_metadata)
         def accepts_feedback():
             return (not self._closed and self._request_id == stopped_token
                     and request["conversation_id"] == self._current_id)
@@ -2225,6 +2251,11 @@ class ChatController(QObject):
 
     def _begin_chat(self, user_message, settings, key, *, job_context=None, character_card=_CURRENT_CHARACTER, selected_files=()):
         agent_settings = self._agent_settings
+        grants = {}
+        for source, attribute in (("screen", "perception_controller"), ("camera", "camera_controller")):
+            grant = getattr(getattr(self, attribute, None), "visual_context_grant", None)
+            if callable(grant):
+                grants[source] = grant(settings.base_url)
         direct_agent = user_message.get("metadata", {}).get("execution_mode") == "agent"
         allow_agent = self._routing_for_turn(user_message["content"], user_message.get("metadata", {}))
         self._request_id += 1
@@ -2306,11 +2337,7 @@ class ChatController(QObject):
                     request["persisted"] = True
                     self.store.update_execution(conversation_id, user_message["id"], request["trace"].snapshot())
                 if self._stop.is_set() or request["cancel"].is_set():
-                    request["trace"].finish("cancelled")
-                    self._save_execution(request, persist=False)
-                    self.store.set_message_status(conversation_id, user_message["id"], "cancelled",
-                                                  execution=request["metadata"]["execution"])
-                    return {"cancelled": True}
+                    raise ApiError("cancelled", "请求已取消。")
                 if user_message.get("metadata", {}).get("agent_execution_started"):
                     raise ApiError("agent_already_attempted", "这条消息已经启动过任务助手；请先检查结果，再发送新的任务消息，避免重复操作。")
                 conversation = self.store.get_conversation(conversation_id)
@@ -2368,7 +2395,6 @@ class ChatController(QObject):
                         if item["id"] == cursor:
                             recent = recent[index + 1:]
                             break
-                events = self.store.recent_screen_events(conversation_id, query=user_message["content"], limit=3)
                 # Retrying a turn reuses its original snapshot. A short follow-up
                 # may refer to the latest selection in this same session only.
                 selection = user_message.get("metadata", {}).get("selection_context")
@@ -2400,13 +2426,24 @@ class ChatController(QObject):
                             memories = self._memory.search(user_message["content"], limit=3)
                     except Exception:
                         memory_warning = "长期记忆检索暂不可用，本轮使用会话和屏幕情境继续。"
+                # Recheck after slow memory retrieval. A mixed summary cannot
+                # be separated by source, so omit it when any source is denied.
+                prior = [item for item in all_messages if item["id"] != user_message["id"]]
+                sources, permitted, denied = admitted_visual_sources(prior, grants)
+                if image_metadata.get("proposal_choice") and "screen" in grants and "screen" not in permitted:
+                    raise ApiError("cancelled", "画面授权已改变，已停止发送提案。")
+                recent = [item for item in recent if item["id"] not in denied]
+                events = []
+                if permitted:
+                    events = [event for event in self.store.recent_screen_events(
+                        conversation_id, query=user_message["content"], limit=3)
+                        if event["source_kind"] in permitted and sources.get(event["message_id"]) == event["source_kind"]]
                 card = request["character_card"]
                 base_prompt = character_system_prompt(card)
                 prompt = direct_agent_system_prompt(card) if direct_agent else agent_system_prompt(base_prompt) if allow_agent else base_prompt
                 context = ContextAssembler(budget, memory_threshold=memory_threshold).assemble(system_prompt=prompt,
                     user_text=self._desktop_prompt_text(turn_text, image_metadata), recent_messages=recent,
-                    summary=context_summary(conversation, [item for item in all_messages
-                                             if item["id"] != user_message["id"]]),
+                    summary="" if denied else context_summary(conversation, prior),
                     screen_events=events, memories=memories, selection_contexts=selections)
                 if self._stop.is_set() or request["cancel"].is_set():
                     raise ApiError("cancelled", "请求已取消。")
@@ -2452,6 +2489,8 @@ class ChatController(QObject):
                     options = {"output_tokens": context.output_reserve}
                     if isinstance(self._client, ApiClient):
                         options["cancellation_event"] = request["cancel"]
+                        if permitted:
+                            options["visual_grants"] = tuple(permitted.values())
                         options["on_delta"] = lambda text: self._stream_delta.emit(token, conversation_id, text)
                         if getattr(context, "policy", "manual") == "model":
                             def recover_capacity(rejected_messages):
@@ -2482,6 +2521,8 @@ class ChatController(QObject):
                     reply = self._client.complete(settings, key,
                         [item for item in request_messages if item["role"] in {"user", "assistant"}])
                 if direct_agent or allow_agent and isinstance(reply, ChatReply) and reply.agent_request is not None:
+                    if any(grant.is_set() for grant in permitted.values()):
+                        raise ApiError("cancelled", "画面授权已改变，未启动电脑协助。")
                     try:
                         route = AgentRequest(turn_text, "agent") if direct_agent else AgentRequest.from_value(reply.agent_request)
                     except AgentValidationError:
@@ -2515,6 +2556,8 @@ class ChatController(QObject):
                         prepared={"api":settings,"key":key,"agent":agent_settings,"gui_key":configured_gui_key}
                         with (self._agent_queue.reserve_guard(request,job_context,prepared=prepared) if self._agent_queue is not None else nullcontext()):
                             with request["write_lock"]:
+                                if request["cancel"].is_set() or self._stop.is_set():
+                                    raise ApiError("cancelled", "请求已取消。")
                                 self.store.reserve_agent_execution(conversation_id, user_message["id"])
                                 request["metadata"]["agent_execution_started"] = True
                                 user_message.setdefault("metadata", {})["agent_execution_started"] = True
@@ -2553,7 +2596,8 @@ class ChatController(QObject):
                                 if job_context is not None:
                                     agent_options["guardian_launch"] = self._agent_queue.guardian_launch(request,job_context)
                         agent_context = {"api": settings, "messages": agent_messages, "gui_api_key": gui_key}
-                        agent_context["resume_messages"] = ordinary_since_agent(all_messages, user_message["id"], trace_redact)
+                        agent_context["resume_messages"] = ordinary_since_agent(
+                            [item for item in all_messages if item["id"] not in denied], user_message["id"], trace_redact)
                         if image_metadata.get("input_names") and not selected_files:
                             raise ApiError("agent_invalid_request", "请重新选择本次协助的输入文件后发起新任务。")
                         agent_context["selected_files"] = selected_files
@@ -2599,6 +2643,10 @@ class ChatController(QObject):
                             if image_url is not None and image_metadata.get("image_id"):
                                 agent_context["current_image_url"] = image_url
                                 agent_context["current_image_id"] = image_metadata["image_id"]
+                        # Stop can win while SQLite is reserving the execution.
+                        # Keep its once-only marker but do not dispatch a task.
+                        if request["cancel"].is_set() or self._stop.is_set():
+                            raise ApiError("cancelled", "请求已取消。")
                         if self._agent_queue is not None: self._agent_queue.service_entered(job_context)
                         outcome = self._agent_service.execute(agent_settings, key, route,
                             agent_context, **agent_options)
@@ -2659,27 +2707,34 @@ class ChatController(QObject):
                 # Do not let an API failure erase an already committed user message.
                 if request["committed"]:
                     return {"history_failure": "回复已保存，但重新读取记录失败。请重新读取此会话。"}
-                stop_unconfirmed = isinstance(exc, ApiError) and exc.code == "agent_stop_unconfirmed"
-                cancelled = (self._stop.is_set() or request["cancel"].is_set()) and not stop_unconfirmed
-                if cancelled: request["stop_confirmed"] = True
+                # Decide and persist one outcome under the same per-message
+                # lock as the provisional Stop writer. The UI uses a
+                # nonblocking commit_lock and cannot accept a late Stop here.
+                with request["write_lock"], request["commit_lock"]:
+                    unconfirmed = isinstance(exc, ApiError) and exc.code == "agent_stop_unconfirmed"
+                    cancelled = (self._stop.is_set() or request["cancel"].is_set()) and not unconfirmed
+                    status = "cancelled" if cancelled else "failed"
+                    request["trace"].finish(status, replace_completed=True, resolve_stop="stop_snapshot" in request)
+                    execution = self._save_execution(request, persist=False)
+                    api_code = exc.code if isinstance(exc, ApiError) else ""
+                    image_error = api_code if api_code in IMAGE_ERRORS and not cancelled else None
+                    options = {"image_error_code": image_error} if image_error else {}
+                    if request.get("agent_kind"):
+                        code = "cancelled" if cancelled else api_code.removeprefix("agent_")
+                        if code in AGENT_ERRORS:
+                            request["metadata"]["agent_error_code"] = code
+                            options["agent_error_code"] = code
+                    self.store.set_message_status(conversation_id, user_message["id"], status,
+                                                  execution=execution, **options)
+                    request["terminal_saved"] = True
+                    if "stop_snapshot" in request:
+                        request["stop_snapshot"] = dict(deepcopy(request["metadata"]), request_status=status)
                 if isinstance(exc, ApiError) and exc.partial_reply and not cancelled:
                     try:
                         self._stream_delta.emit(token, conversation_id,
                             self._redact_known_secrets(exc.partial_reply, key))
                     except RuntimeError:
                         pass
-                request["trace"].finish("cancelled" if cancelled else "failed", replace_completed=True)
-                self._save_execution(request, persist=False)
-                image_error = exc.code if isinstance(exc, ApiError) and exc.code in IMAGE_ERRORS and not cancelled else None
-                status_options = {"image_error_code": image_error} if image_error else {}
-                status_options["execution"] = request["metadata"]["execution"]
-                if isinstance(exc, ApiError) and request.get("agent_kind"):
-                    code = exc.code[6:] if exc.code.startswith("agent_") else exc.code
-                    if code in AGENT_ERRORS:
-                        request["metadata"]["agent_error_code"] = code
-                        status_options["agent_error_code"] = code
-                self.store.set_message_status(conversation_id, user_message["id"],
-                                              "cancelled" if cancelled else "failed", **status_options)
                 if cancelled:
                     return {"cancelled": True}
                 return {"failure": self._redact_known_secrets(str(exc), key) if isinstance(exc, (ApiError, StoreError))
@@ -2930,7 +2985,7 @@ class ChatController(QObject):
 
     def record_screen_comment(self, conversation_id, content, *, event_id, app_name,
                               context_summary, event_type, emotion="neutral", observed_at=None,
-                              source_kind="screen", proposal=None, decision_trace=None):
+                              source_kind="screen", proposal=None, decision_trace=None, delivery_current=None):
         if source_kind not in ("screen", "camera"):
             return None
         if (self._closed or conversation_id in self._invalidating_conversations
@@ -2965,8 +3020,20 @@ class ChatController(QObject):
                 observed_at=observed_at, message_id=reference["message_id"], metadata=event_metadata,
                 source_kind=source_kind, created_at=datetime.now(timezone.utc).isoformat(timespec="microseconds"))
             return message, self.store.get_conversation(conversation_id), self.store.load_messages(conversation_id)
+        completion_handled = False
         def finished(result, error):
+            nonlocal completion_handled
+            if completion_handled:
+                return
+            completion_handled = True
             self._pending_screen_count[conversation_id] -= 1
+            if self._closed:
+                return
+            if delivery_current is not None and not delivery_current():
+                # The write may already have committed. Do not project a stale card or
+                # launch work after the originating visual request was cancelled.
+                self.screen_comment_finished.emit(dict(reference, delivery_cancelled=True), error)
+                return
             if error:
                 self._set_error(("摄像头" if source_kind == "camera" else "屏幕") + "评论未能保存：" + error)
                 self.screen_comment_finished.emit(reference, error)
@@ -2974,10 +3041,31 @@ class ChatController(QObject):
             self._install_snapshot(conversation_id, result[1], result[2])
             self._refresh_conversations()
             self.screen_comment_finished.emit(reference, "")
-            configuration = self._configuration_for_metadata()
-            self._schedule_metadata(conversation_id, *(configuration or (None, "")))
+            if delivery_current is None or delivery_current():
+                # Saving a visual observation never authorizes a second model request.
+                self._schedule_metadata(conversation_id, None, "")
         self._runner.submit(save, finished)
         return reference
+
+    def respond_to_screen_comment(self, conversation_id, message_id, choice) -> bool:
+        """Only an explicit action on the current ordinary screen message can train a preference."""
+        if (self._closed or self._history_loading or conversation_id != self._current_id
+                or conversation_id in self._invalidating_conversations
+                or conversation_id in self._deleted_conversations or choice not in ("mute_similar", "dismiss")):
+            return False
+        message = next((item for item in self._messages if item.get("id") == message_id
+                        and item.get("source") == "proactive_screen"), None)
+        event = message.get("screen_event") if message else None
+        if (not isinstance(event, dict) or event.get("source_kind") != "screen"
+                or "proposal" in (event.get("metadata") or {}) or event.get("reminder_feedback")):
+            return False
+        perception = getattr(self, "perception_controller", None)
+        if not perception or not perception.record_user_feedback(
+                message_id, choice, conversation_id=conversation_id, from_history=True):
+            return False
+        event["reminder_feedback"] = choice
+        self._notify_messages_changed()
+        return True
 
     def _find_proposal_message(self, conversation_id: str, message_id: str) -> dict | None:
         if conversation_id == self._current_id:
@@ -3078,6 +3166,10 @@ class ChatController(QObject):
             if choice in {"dismiss", "snooze_app", "less_often"}:
                 ok = self._resolve_proposal(conversation_id, spec)
             else:
+                perception = getattr(self, "perception_controller", None)
+                if perception is not None and (perception.paused or not perception.settings.enabled
+                                                or not perception.remote_authorized):
+                    return {"ok": False, "error": "屏幕感知已暂停或接收服务未获授权，未发送提案。请先核对感知设置。"}
                 if self._busy or self._history_loading:
                     return {"ok": False, "error": "当前有对话正在进行，完成后可继续。"}
                 app, summary = event.get("app_name") or "当前窗口", event.get("context_summary") or proposal.get("title", "")
@@ -3101,15 +3193,6 @@ class ChatController(QObject):
             return {"ok": True, "status": statuses[choice]} if ok else {"ok": False, "error": self._error or "操作未能完成。"}
         finally:
             self._resolving_proposals.discard(identity)
-
-    def _configuration_for_metadata(self):
-        try:
-            settings = self._settings_manager.load_api_settings()
-            key = self._settings_manager.get_api_key()
-            settings.validate()
-            return (settings, key) if key else None
-        except (SettingsError, CredentialsError):
-            return None
 
     def _schedule_metadata(self, conversation_id, settings, key):
         if self._closed or conversation_id in self._metadata_active:

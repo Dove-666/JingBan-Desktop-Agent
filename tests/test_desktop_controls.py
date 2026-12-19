@@ -82,7 +82,7 @@ class DesktopControlsTests(unittest.TestCase):
         self.assertFalse(perception.begin_local_observation())
         self.assertEqual(scene.capture_calls, calls)
         self.assertEqual(self.settings.load_perception_settings(), preferences)
-        self.assertEqual(self.session.tray.screen_action.text(), "开启屏幕感知")
+        self.assertEqual(self.session.tray.screen_action.text(), "恢复屏幕感知")
         self.session.tray.screen_action.trigger()
         self.assertFalse(perception.paused)
         self.assertTrue(perception._timer.isActive())

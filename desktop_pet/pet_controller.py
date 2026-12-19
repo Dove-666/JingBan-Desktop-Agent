@@ -454,7 +454,7 @@ class PetController(QObject):
             # The animation controller refuses it while dragging.
             self.pet.animation.play_surprised()
 
-    def respond(self, text: str, emotion: str = "neutral", *, conversation_link=None) -> None:
+    def respond(self, text: str, emotion: str = "neutral", *, conversation_link=None) -> bool:
         """Common character feedback interface; never adds perception to chat history."""
         source = conversation_link.get("source_kind", "chat") if isinstance(conversation_link, dict) else "chat"
         has_proposal = isinstance(conversation_link, dict) and isinstance(conversation_link.get("proposal"), dict)
@@ -463,10 +463,11 @@ class PetController(QObject):
             minimum_ms = 18_000 if has_proposal else 6000
             per_char_ms = 160 if has_proposal else 140
             base_ms = 3000 if has_proposal else 1800
-            self.pet.bubble.say(
+            return self.pet.bubble.say(
                 text,
                 max(minimum_ms, self.pet.config.bubble_duration_ms, base_ms + len(text) * per_char_ms),
                 conversation_link=conversation_link,
                 compact=source == "chat",
             )
+        return False
 

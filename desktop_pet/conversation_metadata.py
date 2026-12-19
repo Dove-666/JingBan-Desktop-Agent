@@ -28,6 +28,30 @@ def _usable(messages: list[dict]) -> list[dict]:
             not in {"queued", "pending", "failed", "cancelled", "interrupted"}]
 
 
+def visual_source(message: dict) -> str:
+    """Return the source of a visual turn, including a linked proposal choice."""
+    event = message.get("screen_event") or {}
+    if message.get("source") == "proactive_camera" or event.get("source_kind") == "camera":
+        return "camera"
+    if (message.get("source") == "proactive_screen" or event or message.get("screen_event_id")
+            or message.get("metadata", {}).get("proposal_choice")):
+        return "screen"
+    return ""
+
+
+def admitted_visual_sources(messages, grants):
+    """Limit automatic context to the authorized sources of earlier turns."""
+    sources = {item["id"]: source for item in messages if (source := visual_source(item))}
+    for item in messages:
+        linked = item.get("metadata", {}).get("reply_to")
+        if isinstance(linked, str) and linked in sources:
+            sources[item["id"]] = sources[linked]
+    permitted = {source: grant for source, grant in grants.items()
+                 if source in sources.values() and grant is not None and not grant.is_set()}
+    denied = {mid for mid, source in sources.items() if source not in permitted}
+    return sources, permitted, denied
+
+
 def context_summary(conversation: dict, messages: list[dict]) -> str:
     """Do not let an older overview bypass the unfinished-turn policy.
 
@@ -88,7 +112,9 @@ def update_session_metadata(store, conversation_id: str, client, settings, key: 
     }
     title = None
     summary = None
-    if client is not None:
+    # Archive summaries have no per-source provenance. The metadata job can
+    # outlive a grant, so use the local fallback for mixed visual archives.
+    if client is not None and not any(visual_source(item) for item in archived):
         try:
             assembled = ContextAssembler(ContextBudget(system_tokens=1200)).assemble(
                 system_prompt=METADATA_PROMPT, user_text=json.dumps(payload, ensure_ascii=False), recent_messages=[])

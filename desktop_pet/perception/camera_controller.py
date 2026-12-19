@@ -49,6 +49,8 @@ class CameraController(PerceptionController):
 
     def _sync_camera(self):
         if self._closed or self.paused or not self.settings.enabled:
+            self._camera_presence = self._camera_activity = "unknown"
+            self._camera_cue_at = None
             self.observer.stop()
             return False
         try:
@@ -105,7 +107,7 @@ class CameraController(PerceptionController):
         self._set_preview(observation.image)
         if not self.busy and not self._analysis_error and not self._persistence_warning:
             self._set_status("摄像头预览已开启；" + (
-                "远程识别已允许，按画面变化与请求间隔分析。" if self.settings.allow_remote
+                "远程识别已允许，按画面变化与请求间隔分析。" if self.remote_authorized
                 else "仅本地预览，没有发送给模型。"))
 
     def runtime_snapshot(self):
@@ -130,7 +132,8 @@ class CameraController(PerceptionController):
     def set_remote_enabled(self, enabled):
         if not isinstance(enabled, bool):
             return False
-        return self.update_settings(replace(self.settings, allow_remote=enabled))
+        return self.update_settings(replace(self.settings, allow_remote=enabled,
+                                            remote_origin=self.remote_origin() if enabled else ""))
 
     def select_device(self, device_id):
         if not isinstance(device_id, str):

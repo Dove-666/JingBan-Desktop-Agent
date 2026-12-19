@@ -290,10 +290,10 @@ class AdaptiveStoreAndFlowTests(unittest.TestCase):
                 self.assertIn("近期屏幕轨迹", second_user_text)
                 self.assertIn("ModuleNotFoundError", second_user_text)
                 spin_until(lambda: pet.bubble.isVisible())
-                # Simulate natural timer expiry -> records 'natural_expire' feedback for ("coding", "work")
+                # A timeout reveals nothing about the user's preferences.
                 pet.bubble._timeout_dismiss()
                 spin_until(lambda: QThreadPool.globalInstance().activeThreadCount() == 0)
-                self.assertIsNotNone(self.store.get_interaction_preference("coding", "work"))
+                self.assertIsNone(self.store.get_interaction_preference("coding", "work"))
 
                 # Dual-modal fusion: Advance clock past screen cooldown, then camera reports user away
                 clock.value += 400.0

@@ -25,7 +25,7 @@ from ..agents.service import _ERROR_MESSAGES as AGENT_ERRORS
 from ..execution_trace import normalize_execution, merge_execution, interrupted_execution
 from ..agent_presentation import AGENT_ACTIVITY, public_agent_trace_sql
 from ..perception.adaptive_engine import (
-    APP_CATEGORIES, FEEDBACK_REWARDS, InteractionPreference, classify_app_category, update_preference,
+    APP_CATEGORIES, FEEDBACK_REWARDS, WEAK_FEEDBACK, InteractionPreference, classify_app_category, update_preference,
 )
 
 
@@ -299,6 +299,14 @@ class ConversationStore:
 
         connection.execute("""CREATE TABLE IF NOT EXISTS app_snoozes (
             app_name TEXT PRIMARY KEY, expires_at TEXT NOT NULL)""")
+        # Local receipts are deliberately outside the conversation sync journal.
+        # Never infer a display or a choice for pre-existing messages.
+        connection.execute("""CREATE TABLE IF NOT EXISTS visual_receipts (
+            message_id TEXT PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE,
+            displayed_at TEXT, opened_at TEXT, expired_at TEXT,
+            feedback_type TEXT CHECK(feedback_type IN ('mute_similar', 'dismiss')),
+            feedback_at TEXT
+        )""")
 
     @staticmethod
     def _app_key(app_name):
@@ -642,17 +650,22 @@ class ConversationStore:
     def load_messages(self, conversation_id: str) -> list[dict]:
         _identifier(conversation_id)
         with self._connection() as connection:
-            rows = connection.execute("""SELECT * FROM messages WHERE conversation_id = ?
-                ORDER BY aura_timestamp(created_at) ASC, rowid ASC""", (conversation_id,)).fetchall()
+            rows = connection.execute("""SELECT m.*, r.feedback_type AS reminder_feedback FROM messages AS m
+                LEFT JOIN visual_receipts AS r ON r.message_id = m.id
+                WHERE m.conversation_id = ?
+                ORDER BY aura_timestamp(m.created_at) ASC, m.rowid ASC""", (conversation_id,)).fetchall()
             messages = [_decoded(row) for row in rows]
             events = {row["id"]: _decoded(row) for row in connection.execute(
                 "SELECT * FROM screen_events WHERE conversation_id = ?", (conversation_id,))}
             for message in messages:
+                feedback = message.pop("reminder_feedback")
                 event_id = message.get("screen_event_id")
                 if event_id:
                     event = dict(events[event_id])
                     event["message_id"] = message["id"]
                     event["comment"] = message["content"]
+                    if feedback:
+                        event["reminder_feedback"] = feedback
                     message["screen_event"] = event
             return messages
 
@@ -1019,12 +1032,10 @@ class ConversationStore:
             else:
                 action = {"accepted_agent":"accept_agent", "accepted_explain":"accept_explain",
                           "dismissed":"dismiss", "less_often":"mute_similar"}[status]
-                trace = metadata.get("decision_trace") or {}
-                category = trace.get("app_category")
-                if category not in APP_CATEGORIES:
-                    category = classify_app_category(event["app_name"], event["context_summary"])
-                preference = self._feedback_in_transaction(connection, category,
-                    (event["event_type"] or "other")[:40], action, timestamp)
+                category = self._event_category(event)
+                if category:
+                    preference = self._feedback_in_transaction(connection, category,
+                        (event["event_type"] or "other")[:40], action, timestamp)
             updated_proposal = dict(proposal)
             updated_proposal["status"] = status
             updated_proposal["resolved_at"] = timestamp
@@ -1142,6 +1153,67 @@ class ConversationStore:
             ).fetchone()
             return self._preference_dict(row)
 
+    @staticmethod
+    def _event_category(event):
+        trace = event["metadata"].get("decision_trace")
+        category = trace.get("app_category") if isinstance(trace, dict) else None
+        if isinstance(category, str) and category in APP_CATEGORIES:
+            return category
+        if event["app_name"].strip():
+            return classify_app_category(event["app_name"], event["context_summary"])
+        return None
+
+    def record_visual_signal(self, message_id, outcome, *, conversation_id=None) -> bool:
+        """Remember each display opportunity, open and timeout separately from learning."""
+        column = {"displayed": "displayed_at", "bubble_click": "opened_at",
+                  "natural_expire": "expired_at"}.get(outcome)
+        if not column:
+            return False
+        _identifier(message_id)
+        if conversation_id is not None:
+            _identifier(conversation_id)
+        with self._connection() as connection:
+            connection.execute("PRAGMA busy_timeout = 250")
+            result = connection.execute(f"""INSERT INTO visual_receipts (message_id, {column})
+                SELECT id, ? FROM messages WHERE id = ? AND role = 'assistant'
+                  AND source IN ('proactive_screen', 'proactive_camera')
+                  AND (? IS NULL OR conversation_id = ?)
+                ON CONFLICT(message_id) DO UPDATE SET {column} = excluded.{column}
+                WHERE visual_receipts.{column} IS NULL""",
+                (_now(), message_id, conversation_id, conversation_id))
+            return result.rowcount == 1
+
+    def record_message_feedback(self, message_id, feedback_type, *, conversation_id=None,
+                                updated_at=None) -> dict | None:
+        """Claim one ordinary screen comment and update its original preference atomically."""
+        if feedback_type not in {"mute_similar", "dismiss"}:
+            return None
+        _identifier(message_id)
+        if conversation_id is not None:
+            _identifier(conversation_id)
+        timestamp = _text(updated_at) if updated_at is not None else _now()
+        with self._connection() as connection:
+            connection.execute("PRAGMA busy_timeout = 250")
+            connection.execute("BEGIN IMMEDIATE")
+            event = _decoded(connection.execute("""SELECT e.* FROM screen_events AS e
+                JOIN messages AS m ON m.screen_event_id = e.id AND m.conversation_id = e.conversation_id
+                WHERE m.id = ? AND m.role = 'assistant' AND m.source = 'proactive_screen'
+                AND e.source_kind = 'screen' AND (? IS NULL OR m.conversation_id = ?)""",
+                (message_id, conversation_id, conversation_id)).fetchone())
+            if not event or "proposal" in event["metadata"]:
+                return None
+            category = self._event_category(event)
+            if not category or not event["event_type"].strip():
+                return None
+            claimed = connection.execute("""INSERT INTO visual_receipts (message_id, feedback_type, feedback_at)
+                VALUES (?, ?, ?) ON CONFLICT(message_id) DO UPDATE SET
+                feedback_type = excluded.feedback_type, feedback_at = excluded.feedback_at
+                WHERE visual_receipts.feedback_type IS NULL""", (message_id, feedback_type, timestamp))
+            if claimed.rowcount != 1:
+                return None
+            return self._feedback_in_transaction(connection, category, event["event_type"][:40],
+                                                 feedback_type, timestamp)
+
     def record_interaction_feedback(
         self,
         app_category: str,
@@ -1149,7 +1221,9 @@ class ConversationStore:
         feedback_type: str,
         *,
         updated_at: str | None = None,
-    ) -> dict:
+    ) -> dict | None:
+        if feedback_type in WEAK_FEEDBACK:
+            return self.get_interaction_preference(app_category, event_kind)
         if app_category not in APP_CATEGORIES or feedback_type not in FEEDBACK_REWARDS:
             raise StoreError("交互反馈参数无效。")
         clean_kind = _text(event_kind)[:40]

@@ -144,7 +144,12 @@ class SpeechBubble(QWidget):
             return resolved
         return light
 
-    def say(self, text: str, duration_ms: int, *, conversation_link=None, compact=False) -> None:
+    def say(self, text: str, duration_ms: int, *, conversation_link=None, compact=False) -> bool:
+        """Report a visible bubble, without claiming that the user read it."""
+        owner = self.parentWidget()
+        if not text.strip() or not owner.isVisible() or owner.isMinimized():
+            self._omit_reply()
+            return False
         clickable = bool(conversation_link and conversation_link.get("conversation_id")
                          and conversation_link.get("message_id"))
         raw_proposal = conversation_link.get("proposal") if clickable else None
@@ -159,7 +164,7 @@ class SpeechBubble(QWidget):
             self._compact_reply = False
         if self._compact_reply and len(text.strip()) > LINKED_PREVIEW_MAX_CHARS:
             self._omit_reply()
-            return
+            return False
         had_interactive = bool(self._conversation_link)
         had_proposal = self._proposal is not None
         if clickable != had_interactive or (proposal is not None) != had_proposal:
@@ -193,14 +198,19 @@ class SpeechBubble(QWidget):
         self._paused_hide_ms = self._paused_page_ms = 0
         self.reposition()
         # A hidden owner must not leave an independent visible speech window.
-        if not self._text or not self.parentWidget().isVisible():
-            return
+        if not self._text or not owner.isVisible() or owner.isMinimized():
+            self._omit_reply()
+            return False
         self.show()
+        if not self.isVisible() or not owner.isVisible() or owner.isMinimized():
+            self._omit_reply()
+            return False
         self.update()
         duration = max(duration_ms, self._reading_time() if len(self._pages) > 1 else duration_ms)
         self.hide_timer.start(duration)
         self._deadline_timer.start(MAX_VISIBLE_MS)
         self._schedule_page()
+        return True
 
     def _clear_proposal_geometry(self) -> None:
         self._proposal = None
@@ -281,7 +291,8 @@ class SpeechBubble(QWidget):
                 if hit is not None and (pressed is None or pressed == hit):
                     link = self._conversation_link
                     if hit == "close":
-                        self._emit_feedback("dismiss")
+                        # Close only hides this preview. Explicit refusal is a
+                        # separate proposal action and keeps its own transaction.
                         self.dismiss()
                     elif hit == "preferences":
                         self._open_reminder_menu(link)
@@ -351,11 +362,9 @@ class SpeechBubble(QWidget):
         super().wheelEvent(event)
 
     def _emit_feedback(self, outcome: str) -> None:
-        # Opening or hiding a proposal leaves its explicit choices available in chat.
-        if self._proposal is not None:
-            return
+        # An open or timeout is a local receipt, including on proposal cards.
         link = self._conversation_link
-        if not isinstance(link, dict) or link.get("source_kind") != "screen":
+        if not isinstance(link, dict) or link.get("source_kind") not in ("screen", "camera"):
             return
         cid = link.get("conversation_id")
         mid = link.get("message_id")

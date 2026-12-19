@@ -405,9 +405,19 @@ class AgentChatRoutingTests(unittest.TestCase):
         self.assertFalse(any(item["content"] == self.api.reply for item in archived if item["role"] == "assistant"))
 
     def test_disabled_computer_permission_fails_before_agent_or_execution_reservation(self):
+        self.settings.save_agent_settings(replace(self.settings.load_agent_settings(), computer_enabled=False))
+        self.chat.refresh_agent_settings()
+        self.assertFalse(self.settings.load_agent_settings().computer_enabled)
+        self.assertTrue(self.chat.agent_settings.enabled)
+        self.assertFalse(self.chat.agent_settings.computer_enabled)
         self.api.route = {"kind": "computer", "task": "打开浏览器"}
-        self.assertTrue(self.chat.send("帮我打开浏览器"))
-        self.finish()
+        with patch.object(self.chat.store, "reserve_agent_execution",
+                          wraps=self.chat.store.reserve_agent_execution) as reserve:
+            self.assertTrue(self.chat.send("帮我打开浏览器"))
+            self.finish()
+            reserve.assert_not_called()
+        self.assertEqual(len(self.api.calls), 1)
+        self.assertTrue(self.api.calls[0]["allow_agent_routing"])
         self.assertEqual(self.agent.calls, [])
         self.assertIn("电脑操作", self.chat.error)
         archived = self.chat.store.load_messages(self.chat.current_conversation_id)
@@ -415,6 +425,23 @@ class AgentChatRoutingTests(unittest.TestCase):
         self.assertFalse(archived[0]["metadata"].get("agent_execution_started", False))
         self.assertEqual(self.chat.error_action, "settings")
         self.assertTrue(self.chat.message_retry_state(self.chat.current_conversation_id, archived[0]["id"])["available"])
+
+    def test_revoking_only_computer_permission_during_routing_prevents_reservation(self):
+        self.api.route = {"kind": "computer", "task": "打开浏览器"}
+        self.api.hold = True
+        self.assertTrue(self.chat.agent_settings.computer_enabled)
+        with patch.object(self.chat.store, "reserve_agent_execution",
+                          wraps=self.chat.store.reserve_agent_execution) as reserve:
+            self.assertTrue(self.chat.send("帮我打开浏览器"))
+            self.spin(self.api.started.is_set)
+            self.settings.save_agent_settings(replace(self.settings.load_agent_settings(), computer_enabled=False))
+            self.chat.refresh_agent_settings()
+            self.assertTrue(self.chat.agent_settings.enabled)
+            self.api.release.set()
+            self.finish()
+            reserve.assert_not_called()
+        self.assertEqual(self.agent.calls, [])
+        self.assertIn("电脑操作", self.chat.error)
 
     def test_gui_route_readiness_and_queue_reuse_global_api_despite_old_separate_config(self):
         configured = replace(self.settings.load_agent_settings(), computer_enabled=True,
@@ -462,8 +489,12 @@ class AgentChatRoutingTests(unittest.TestCase):
         self.settings.save_agent_settings(configured)
         self.chat.refresh_agent_settings()
         self.api.route = {"kind": "computer", "task": "打开浏览器"}
-        self.assertTrue(self.chat.send("帮我打开浏览器"))
-        self.finish()
+        self.assertTrue(self.chat.agent_settings.computer_enabled)
+        with patch.object(self.chat.store, "reserve_agent_execution",
+                          wraps=self.chat.store.reserve_agent_execution) as reserve:
+            self.assertTrue(self.chat.send("帮我打开浏览器"))
+            self.finish()
+            reserve.assert_called_once()
         self.assertEqual(len(self.agent.calls), 1)
         execution = self.agent.calls[0]
         self.assertEqual(execution["context"]["gui_api_key"], KEY)
@@ -524,6 +555,94 @@ class AgentChatRoutingTests(unittest.TestCase):
         self.assertIn("再发新的任务消息", retry_state["status"])
         self.assertEqual(self.chat.error_action, "")
         self.assertFalse(self.chat.retry(self.chat.current_conversation_id, archived[0]["id"]))
+        self.assert_stop_outcome("cancelled", "cancelled")
+
+    def assert_stop_outcome(self, status, code):
+        cid = self.chat.current_conversation_id
+        saved = ConversationStore(self.chat.store.path).load_messages(cid)
+        for rows in (saved, self.chat.messages):
+            self.assertEqual(len(rows), 1)
+            meta = rows[0]["metadata"]
+            self.assertEqual(meta["request_status"], status)
+            self.assertEqual(meta["agent_error_code"], code)
+            self.assertTrue(meta["agent_execution_started"])
+            self.assertEqual(meta["execution"]["state"], status)
+            summaries = [event["id"] for event in meta["execution"]["events"]
+                         if event["id"] in {"summary:interrupted", "summary:cancelled", "summary:failed"}]
+            self.assertEqual(summaries, ["summary:" + status])
+        self.assertFalse(self.chat.message_retry_state(cid, saved[0]["id"])["available"])
+
+    def test_history_read_while_stopping_cannot_predict_or_undo_stop_confirmation(self):
+        self.agent.hold = self.agent.ignore_cancellation = True
+        self.assertTrue(self.chat.send("帮我创建一个测试文件"))
+        self.spin(self.agent.started.is_set)
+        cid = self.chat.current_conversation_id
+        self.assertTrue(self.chat.stop_request())
+        self.spin(lambda: not self.chat._pending_cancel_count.get(cid))
+        pending = self.chat.store.load_messages(cid)
+        self.chat._install_snapshot(cid, None, pending)
+        self.assert_stop_outcome("interrupted", "stop_unconfirmed")
+        self.agent.release.set()
+        self.finish()
+        self.assert_stop_outcome("cancelled", "cancelled")
+        self.chat._install_snapshot(cid, None, pending)
+        self.assert_stop_outcome("cancelled", "cancelled")
+
+    def test_stop_during_reservation_preserves_marker_without_dispatching_agent(self):
+        reserved, release = threading.Event(), threading.Event()
+        reserve = self.chat.store.reserve_agent_execution
+
+        def wait_after_reservation(*args):
+            reserve(*args)
+            reserved.set()
+            if not release.wait(5):
+                raise AssertionError("reservation was not released")
+
+        with patch.object(self.chat.store, "reserve_agent_execution", side_effect=wait_after_reservation):
+            try:
+                self.assertTrue(self.chat.send("帮我创建一个测试文件"))
+                self.spin(reserved.is_set)
+                self.assertTrue(self.chat.stop_request())
+            finally:
+                release.set()
+            self.finish()
+        self.assertEqual(len(self.agent.calls), 0)
+        self.assert_stop_outcome("cancelled", "cancelled")
+
+    def test_delayed_stop_write_does_not_overwrite_unconfirmed_cleanup_failure(self):
+        self.agent.hold = self.agent.ignore_cancellation = True
+        self.agent.failure = AgentError("stop_unconfirmed", "电脑操作结束尚未确认。")
+        self.assertTrue(self.chat.send("帮我创建一个测试文件"))
+        self.spin(self.agent.started.is_set)
+        cid = self.chat.current_conversation_id
+        target = (cid, self.chat.messages[0]["id"])
+        entered, release = threading.Event(), threading.Event()
+        submit = self.chat._submit_image_storage_task
+
+        def delay_stop(function, callback, **kwargs):
+            if function.__name__ != "persist_cancelled":
+                return submit(function, callback, **kwargs)
+
+            def delayed():
+                entered.set()
+                if not release.wait(5):
+                    raise AssertionError("stop writer was not released")
+                return function()
+
+            return submit(delayed, callback, **kwargs)
+
+        with patch.object(self.chat, "_submit_image_storage_task", side_effect=delay_stop):
+            try:
+                self.assertTrue(self.chat.stop_request())
+                self.spin(entered.is_set)
+                self.agent.release.set()
+                self.spin(lambda: target not in self.chat._requests)
+                self.assertEqual(self.chat._pending_cancel_count[cid], 1)
+            finally:
+                release.set()
+            self.finish()
+        self.assert_stop_outcome("failed", "stop_unconfirmed")
+        self.assertNotIn("任务已停止", self.chat.error)
 
     def test_switching_sessions_keeps_old_task_progress_and_speech_out_of_new_chat(self):
         self.agent.hold = True

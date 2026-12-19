@@ -60,15 +60,20 @@ _REASONS = {
     "manual_proposal": "按请求分析并生成主动提案",
     "low_adaptive_score": "综合可打扰评分未达动态阈值",
     "user_away": "摄像头检测到暂时离席，暂停打扰",
-    "user_busy": "正在聊天或拖动，暂不打扰",
+    "user_busy": "用户正在操作，暂不打扰",
+    "resolved": "问题已解决，取消提醒",
+    "no_new_evidence": "没有新失败证据，保持安静",
+    "cancelled": "已取消展示，未消耗发言次数",
     "user_idle": "用户长时间无操作，暂停互动",
     "disabled": "屏幕感知尚未启用",
     "invalid_clock": "计时信息异常",
     "invalid_settings": "感知设置无效",
     "invalid_event": "模型分析结果无效",
     "manual_comment": "用户请求评论当前画面",
+    "saving": "正在保存，尚未展示气泡",
     "save_failed": "评论保存失败，未消耗发言次数",
-    "saved_only": "已存入对话，当前操作优先未弹气泡",
+    "saved_only": "已存入对话，未展示气泡",
+    "not_displayed": "未展示气泡，未消耗发言次数",
     "analysis_failed": "识别请求失败",
     "analysis_recovered": "识别已恢复",
     "permission_save_failed": "设置保存失败",
@@ -393,7 +398,8 @@ class PerceptionPanel(QWidget):
         self.pause_notice = QWidget()
         pause_row = QHBoxLayout(self.pause_notice)
         pause_row.setContentsMargins(12, 6, 12, 6)
-        pause_row.addWidget(_label("本次运行已暂停屏幕感知，不截图、不发起分析。", "status"), 1)
+        self.pause_text = _label("本次运行已暂停屏幕感知，不截图、不发起分析。", "status")
+        pause_row.addWidget(self.pause_text, 1)
         self.resume_button = QPushButton("恢复感知")
         self.resume_button.setObjectName("resumePerceptionButton")
         self.resume_button.clicked.connect(lambda: self.controller.set_paused(False))
@@ -548,6 +554,9 @@ class PerceptionPanel(QWidget):
         layout.addStretch()
 
         controller.settings_changed.connect(self._load_settings)
+        service_signal = getattr(controller, "service_changed", None)
+        if service_signal is not None:
+            service_signal.connect(self._service_changed)
         controller.status_changed.connect(self._status_changed)
         controller.details_changed.connect(self._details_changed)
         controller.preview_changed.connect(self._preview_changed)
@@ -816,7 +825,8 @@ class PerceptionPanel(QWidget):
             messages.append("上次识别失败：" + str(info["analysisError"]) + " 请检查 API 设置后重新评论；成功识别后会解除提示。")
         self.runtime_error_label.setText("\n".join(message for message in messages if message))
         self.runtime_error_label.setVisible(any(messages))
-        mode = "已暂停" if info.get("paused") else ("观察中" if info.get("enabled") else "已关闭")
+        presenting = bool(info.get("presenting"))
+        mode = "演示中" if presenting else "已暂停" if info.get("paused") else ("观察中" if info.get("enabled") else "已关闭")
         remote = "允许远程" if info.get("allowRemote") else "仅本地"
         next_observation = info.get("nextObservationSeconds")
         observation = f"下次观察 {next_observation} 秒" if next_observation is not None else "观察计时已停止"
@@ -827,7 +837,12 @@ class PerceptionPanel(QWidget):
             f"发言冷却 {info.get('cooldownSeconds', 0)} 秒 · 本小时剩余 {info.get('hourlyRemaining', 0)} 次 · "
             f"分析间隔剩余 {info.get('nextAnalysisSeconds', 0)} 秒 · {success}"
         )
-        self.pause_button.setText("恢复感知" if info.get("paused") else "暂停感知")
+        self.pause_button.setText("演示中" if presenting else "恢复感知" if info.get("paused") else "暂停感知")
+        self.pause_button.setEnabled(not presenting and callable(getattr(self.controller, "set_paused", None)))
+        self.resume_button.setVisible(not presenting)
+        self.pause_text.setText("演示中。请在托盘或常规设置结束演示，已发出的请求无法撤回。"
+                                if presenting else "本次运行已暂停屏幕感知，不截图、不发起分析。")
+        self._refresh_consent_hint()
         self._update_preview_status()
         if isinstance(info.get("adaptive"), dict):
             self._adaptive_changed(info["adaptive"])
@@ -1028,12 +1043,12 @@ class PerceptionPanel(QWidget):
         self.enabled_checkbox.setChecked(settings.enabled)
         self.enabled_checkbox.blockSignals(False)
         self.remote_checkbox.blockSignals(True)
-        self.remote_checkbox.setChecked(settings.allow_remote)
+        self.remote_checkbox.setChecked(settings.allow_remote and getattr(self.controller, "remote_authorized", True))
         self.remote_checkbox.blockSignals(False)
         self.scope_checkbox.setChecked(settings.selected_window_only)
         self._approved_origin = settings.remote_origin
-        origin = getattr(self.controller, "remote_origin", lambda: "")()
-        self.consent_hint.setText(f"可先保存本地观察，再预览将发送的窗口。接收服务为 {origin or '尚未配置'}。")
+        self._approved_selected_only = settings.selected_window_only
+        self._refresh_consent_hint()
         self.observation_interval_input.setValue(settings.observation_interval_seconds)
         self.analysis_interval_input.setValue(settings.analysis_interval_seconds)
         self.change_threshold_input.setValue(settings.change_threshold)
@@ -1044,6 +1059,27 @@ class PerceptionPanel(QWidget):
         self.commentary_mode_combo.setCurrentIndex(max(0, index))
         self.privacy_keywords_input.setPlainText("\n".join(settings.privacy_keywords))
         self.excluded_apps_input.setPlainText("\n".join(settings.excluded_apps))
+        self._refresh_observe_button()
+
+    def _refresh_consent_hint(self):
+        settings = self.controller.settings
+        selected = getattr(getattr(self.controller, "observer", None), "selected_application", "")
+        scope = (f"仅选定窗口（{selected or '尚未选择'}）" if settings.selected_window_only
+                 else "符合隐私规则的前台窗口")
+        origin = getattr(self.controller, "remote_origin", lambda: "")()
+        allowed = getattr(self.controller, "remote_authorized", settings.allow_remote)
+        grant = "已授权" if allowed else "未授权，不发送画面"
+        self.consent_hint.setText(f"当前范围为{scope}。可在上方暂停感知，或从托盘开启演示模式。\n"
+                                  f"接收服务为 {origin or '尚未配置'}（{grant}）。")
+
+    def _service_changed(self):
+        self._cancel_pending_observation()
+        self._approved_origin = self.controller.settings.remote_origin
+        self._approved_selected_only = self.controller.settings.selected_window_only
+        self.remote_checkbox.blockSignals(True)
+        self.remote_checkbox.setChecked(getattr(self.controller, "remote_authorized", self.controller.settings.allow_remote))
+        self.remote_checkbox.blockSignals(False)
+        self._refresh_consent_hint()
         self._refresh_observe_button()
 
     def _enabled_toggled(self, enabled: bool) -> None:
@@ -1074,12 +1110,13 @@ class PerceptionPanel(QWidget):
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
-        if result != QMessageBox.StandardButton.Yes:
+        if result != QMessageBox.StandardButton.Yes or (callable(origin_getter) and origin != origin_getter()):
             self.remote_checkbox.blockSignals(True)
             self.remote_checkbox.setChecked(False)
             self.remote_checkbox.blockSignals(False)
         else:
             self._approved_origin = origin
+            self._approved_selected_only = self.scope_checkbox.isChecked()
         self._refresh_comment_button()
 
     def _revoke_permissions(self, *, local=False, remote=False) -> None:
@@ -1102,6 +1139,12 @@ class PerceptionPanel(QWidget):
     def _save(self) -> None:
         self._cancel_pending_observation()
         self._feedback("")
+        if self.remote_checkbox.isChecked() and self._approved_selected_only and not self.scope_checkbox.isChecked():
+            self._confirm_remote(True)
+            if not self.remote_checkbox.isChecked():
+                self._feedback("未扩大授权范围，已保存的设置保持不变。")
+                self._service_changed()
+                return
         try:
             settings = replace(
                 self.controller.settings,

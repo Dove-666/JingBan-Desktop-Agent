@@ -858,6 +858,9 @@ class AssistantChatPanel(ChatPanel):
                     if trace:
                         screen_event["decision_trace"] = trace
                 raw_proposal = event_meta.get("proposal") if isinstance(event_meta, dict) else None
+                if (screen_event["source_kind"] == "screen" and raw_proposal is None
+                        and event.get("reminder_feedback") in ("mute_similar", "dismiss")):
+                    screen_event["reminder_feedback"] = event["reminder_feedback"]
                 if isinstance(raw_proposal, dict) and screen_event["source_kind"] != "camera":
                     intent = raw_proposal.get("intent")
                     title = raw_proposal.get("title")
@@ -1083,6 +1086,12 @@ class AssistantChatPanel(ChatPanel):
             return self._open_artifact_result(data)["status"] == "saved"
         if action == "respondProactiveProposal":
             return bool(self._respond_proactive_proposal_result(data).get("ok"))
+        if action == "screenReminderFeedback":
+            handler = getattr(chat, "respond_to_screen_comment", None)
+            return (not loading and callable(handler) and set(data) == {"conversationId", "messageId", "choice"}
+                    and data["conversationId"] == cid and isinstance(data["messageId"], str)
+                    and data["choice"] in ("mute_similar", "dismiss")
+                    and handler(cid, data["messageId"], data["choice"]))
         if action == "openAgentSettings":
             if callable(self._settings_page_opener):
                 self._settings_page_opener("agent")
