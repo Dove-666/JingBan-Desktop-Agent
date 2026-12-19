@@ -16,8 +16,8 @@ android {
         applicationId = "com.aura.companion"
         minSdk = 26
         targetSdk = 35
-        versionCode = 32
-        versionName = "1.21.2"
+        versionCode = 33
+        versionName = "1.21.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables.useSupportLibrary = true
     }
