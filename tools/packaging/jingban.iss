@@ -48,7 +48,7 @@ Name: "chinesesimp"; MessagesFile: "{#ChineseLanguage}"
 Name: "desktopicon"; Description: "创建桌面快捷方式"; GroupDescription: "快捷方式："; Flags: unchecked
 
 [Files]
-Source: "{#PayloadDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#PayloadDir}\*"; DestDir: "{code:PayloadRoot}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\鲸伴"; Filename: "{app}\鲸伴.exe"; WorkingDir: "{app}"
@@ -56,3 +56,13 @@ Name: "{autodesktop}\鲸伴"; Filename: "{app}\鲸伴.exe"; WorkingDir: "{app}";
 
 [Run]
 Filename: "{app}\鲸伴.exe"; Description: "启动鲸伴"; Flags: nowait postinstall skipifsilent
+
+[Code]
+function PayloadRoot(Param: String): String;
+begin
+  // Some bundled DevTools files exceed MAX_PATH under a normal user profile.
+  // Extend only file I/O paths. Keep shortcuts, registration and launches conventional.
+  Result := ExpandConstant('{app}');
+  if Copy(Result, 2, 2) = ':\' then
+    Result := '\\?\' + Result;
+end;
