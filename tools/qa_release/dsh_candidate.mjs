@@ -16,8 +16,10 @@ const repository = resolve(dirname(script), '..', '..');
 const args = process.argv.slice(2);
 const option = name => { const index = args.indexOf(name); return index < 0 ? undefined : args[index + 1]; };
 const payloadArg = option('--payload');
-const skipNativeInput = args.includes('--skip-native-input');
-if (!payloadArg || (!skipNativeInput && !option('--fixture'))) throw new Error('Usage: node dsh_candidate.mjs --payload <installed directory> (--fixture <owned fixture.exe> | --skip-native-input) [--output <summary.json>]');
+const filesOnly = args.includes('--files-only');
+const skipNativeInput = filesOnly || args.includes('--skip-native-input');
+if (filesOnly && option('--fixture')) throw new Error('File-only acceptance cannot use a desktop fixture.');
+if (!payloadArg || (!skipNativeInput && !option('--fixture'))) throw new Error('Usage: node dsh_candidate.mjs --payload <installed directory> (--fixture <owned fixture.exe> | --skip-native-input | --files-only) [--output <summary.json>]');
 const payload = realpathSync(resolve(payloadArg));
 const nodePath = join(payload, '_internal', 'runtime', 'node', 'node.exe');
 const backend = join(payload, '_internal', 'agent_backend', 'deepseek_harness');
@@ -41,7 +43,7 @@ if (!args.includes('--isolated-child')) {
     USERPROFILE: profile, HOME: profile, APPDATA: join(profile, 'AppData'), LOCALAPPDATA: join(profile, 'LocalAppData'),
     TEMP: join(profile, 'tmp'), TMP: join(profile, 'tmp'), LANG: 'zh_CN.UTF-8', TZ: 'Asia/Shanghai' });
   const child = spawn(nodePath, [script, '--payload', payload, '--output', output, '--isolated-child', '--work', work,
-    ...skipNativeInput ? ['--skip-native-input'] : [],
+    ...filesOnly ? ['--files-only'] : skipNativeInput ? ['--skip-native-input'] : [],
     ...fixtureSource ? ['--fixture', fixtureSource] : []], {
     cwd: work, env, windowsHide: true, stdio: ['ignore', 'inherit', 'inherit'],
   });
@@ -155,8 +157,9 @@ function docxFixture() {
 async function accept() {
   const work = realpathSync(option('--work'));
   const summary = { ok: false, acceptance_complete: false, payload, work, real_api_calls: 0,
-    native_input: skipNativeInput ? 'not_run_desktop_busy' : 'pending',
-    scope: skipNativeInput ? 'files-resume-readonly-computer-office-native-hashes' : 'full-installed-candidate',
+    native_input: filesOnly ? 'not_requested' : skipNativeInput ? 'not_run_desktop_busy' : 'pending',
+    scope: filesOnly ? 'files-resume-office-native-hashes' :
+      skipNativeInput ? 'files-resume-readonly-computer-office-native-hashes' : 'full-installed-candidate',
     started_at: new Date().toISOString() };
   const runners = [];
   let server, converter;
@@ -224,7 +227,9 @@ async function accept() {
     const frame = { type: 'run', id: 'candidate-file', task: '写入、读取并交付验收文件。',
       config: { base_url: server.url, model: 'candidate-fixture', api_key: 'owned-payload-test',
         supports_vision: false, reasoning: { profile: 'deepseek', value: 'high', control: 'effort', values: ['default', 'none', 'high'] } },
-      options: { workspace: join(work, '任务 工作区'), tools_enabled: true, computer_enabled: false },
+      // Exercise writes inside the owned workspace, as in sdk.integration.test.mjs.
+      // The mock models a file conversation and has no automated review endpoint.
+      options: { workspace: join(work, '任务 工作区'), tools_enabled: true, computer_enabled: false, approval_mode: 'ask' },
       storage: { home: join(work, 'DSH 私有状态'), session_id: null }, context: {} };
     async function run(input) {
       const runner = new HarnessRunner({ emit: event => events.push(event) });
@@ -251,13 +256,19 @@ async function accept() {
       storage: { ...frame.storage, session_id: first.dsh_session_id } });
     assert.equal(second.dsh_session_id, first.dsh_session_id);
     assert.equal(second.reply, '已恢复刚才的原生会话。');
-    const computer = await run({ ...frame, id: 'candidate-computer', task: '仅列出应用，不操作任何窗口。',
-      options: { ...frame.options, computer_enabled: true },
-      storage: { home: join(work, 'DSH 电脑状态'), session_id: null } });
-    assert.equal(computer.reply, '电脑工具只读验收完成。');
-    assert.ok(events.some(event => event.kind === 'computer' && event.name === 'cua' && event.status === 'completed'));
+    if (!filesOnly) {
+      const computer = await run({ ...frame, id: 'candidate-computer', task: '仅列出应用，不操作任何窗口。',
+        options: { ...frame.options, computer_enabled: true, approval_mode: 'auto' },
+        storage: { home: join(work, 'DSH 电脑状态'), session_id: null } });
+      assert.equal(computer.reply, '电脑工具只读验收完成。');
+      assert.ok(events.some(event => event.kind === 'computer' && event.name === 'cua' && event.status === 'completed'));
+    } else {
+      assert.ok(!events.some(event => event.kind === 'computer'));
+    }
+    assert.equal(server.errors.length, 0);
+    assert.equal(server.count, filesOnly ? 5 : 7);
     assert.ok(!events.some(event => event.type === 'interaction'));
-    summary.agent = { file_sha256: await digest(file), resumed_session: true, computer_tool: 'cua',
+    summary.agent = { file_sha256: await digest(file), resumed_session: true, computer_tool: filesOnly ? null : 'cua',
       completed_tools: events.filter(event => event.type === 'activity' && event.status === 'completed').length,
       mock_model_requests: server.count, child_processes_closed: true };
     server.close(); server = null;

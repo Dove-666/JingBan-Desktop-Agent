@@ -86,6 +86,8 @@ Beta.3 基于当前源码重新冻结并应用截图默认值，复核 exe 内�
 
    此路径必须是真正位于项目外的候选副本或安装目录；脚本会用包内 Node 和隔离配置重启验证。原生电脑操作还需处于解锁的交互桌面，使用专用测试窗口。源码测试通过不能代替此项。
 
+   只验证文件流程时，用 `--files-only` 替代 `--fixture`。模拟服务只处理五次本机请求，测试在独立工作区使用“请求批准”模式，核对文件写入、读取、交付、会话恢复、原生文件哈希和 Office 转换。此模式不枚举桌面应用，也不输入键鼠。报告保留 `acceptance_complete=false`，不覆盖自动审批或电脑控制。
+
    桌面正在使用时改传 `--skip-native-input`，仍检查真实 SDK、会话恢复、文件交付、只读电脑工具及 Office 转换，但报告会保留 `acceptance_complete=false`，不得将其记为原生键鼠验收。先用构建脚本的 `--installer-only` 和 `--portable-only` 生成待验收文件；安装卸载驱动 `tools/qa_release/accept_installer.py` 可使用 `--non-interactive --verify-dsh-runtime --verify-private-literals`，实际装入项目外目录，检查包内运行时和隐私后卸载，不抢占前台。
 
 7. 候选核验、安装卸载检查完成，并明确记录原生操作测试的实际覆盖范围后发布：
